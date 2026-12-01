@@ -108,11 +108,9 @@ Notable wins:
    - OOR / hostile: `N/A` (not hidden).
    - Inspect frame: same overlay + slot GS when Blizzard_InspectUI loads.
    - Hunter / Titan Grip sanity vs Lite on same gear.
-   - `/gs2 cache` prints your score.
-
 ### 2026-12-01 — GEA-4 ExtraFuncs duel popup (implemented)
 
-- `ExtraFuncs.lua` lives **inside** `GearScore2\` and is loaded from `GearScore2.toc` (not a separate addon).
+- Duel ExtraFuncs source lives in `tools\ExtraFuncs.lua`; deploy embeds it into `GearScore2.lua` (not a separate TOC/addon file).
 - GearScore2: `GetScore` sums resilience in the same slot pass; cache stores `entry.resilience`; `SCORING_REVISION = 16`.
 - Duel `DUEL_REQUESTED` popup: GS (cache/`...` + gradient), Resilience, icons 13/14/16 (blank if empty; hover tip via hyperlink when Inspect open), labels under Accept/Decline, auto-grow/restore height.
 - Deploy script syncs **GearScore2 only** (and removes any leftover `AddOns\ExtraFuncs`).
@@ -122,11 +120,10 @@ Notable wins:
 
 - Cause: panel was anchored below Accept/Decline while buttons sit on the popup bottom edge → content clipped off-frame; event-only attach could race `StaticPopup_Show`.
 - Fix: grow popup, lift buttons, place panel in bottom space; hook `StaticPopup_Show` + wrap `StaticPopupDialogs["DUEL_REQUESTED"].OnShow` (no HookScript OnShow — errors if missing in 3.3.5); paint `...` immediately; temp `GS2.EF_DEBUG` chat prints on load/attach.
-- TOC: `ExtraFuncs.lua` last after core.
-- FrameXML.log: `Error loading ExtraFuncs.lua` — this client rejects **any new TOC .lua file** (even a 2-line stub; same for `DuelPopup.lua`). `loadfile` is also nil in the sandbox (caused the in-game error at GearScore2.lua:113).
-- Fix: keep editable `ExtraFuncs.lua` on disk; deploy script embeds it into `GearScore2.lua` between `GS2_EXTRAFUNCS_BEGIN/END`; TOC lists only the original 5 lua files. No FrameXML GearScore2 error after reload.
+- FrameXML.log: `Error loading ExtraFuncs.lua` — this client rejects **any new TOC .lua file** (even a 2-line stub; same for `DuelPopup.lua`). `loadfile` is also nil in the sandbox.
+- Fix: editable ExtraFuncs in `tools\ExtraFuncs.lua`; deploy embeds into `GearScore2.lua` between `GS2_EXTRAFUNCS_BEGIN/END`; TOC lists only the original 5 lua files.
 - Polish: icons 26px (−20%), ±5px icon-row margins, higher bottom pad so icons sit inside border; removed EF debug chat / redundant re-attach noise.
-- Ship 1.0.0: stripped dump/debug and player slash commands; ExtraFuncs embedded-only in install; release zip via deploy (`dist\GearScore2.zip`).
+- Ship 1.0.0: no slash commands; project `GearScore2\` == install == `dist\GearScore2.zip` (deploy verifies hashes + embed).
 
 ### Next
 
