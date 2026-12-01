@@ -126,7 +126,7 @@ Notable wins:
 - FrameXML.log: `Error loading ExtraFuncs.lua` — this client rejects **any new TOC .lua file** (even a 2-line stub; same for `DuelPopup.lua`). `loadfile` is also nil in the sandbox (caused the in-game error at GearScore2.lua:113).
 - Fix: keep editable `ExtraFuncs.lua` on disk; deploy script embeds it into `GearScore2.lua` between `GS2_EXTRAFUNCS_BEGIN/END`; TOC lists only the original 5 lua files. No FrameXML GearScore2 error after reload.
 - Polish: icons 26px (−20%), ±5px icon-row margins, higher bottom pad so icons sit inside border; removed EF debug chat / redundant re-attach noise.
-- Ship 1.0.0: stripped dump/debug slash paths; ExtraFuncs embedded-only in install; README.txt; release zip via deploy (`dist\GearScore2-1.0.0.zip`).
+- Ship 1.0.0: stripped dump/debug and player slash commands; ExtraFuncs embedded-only in install; release zip via deploy (`dist\GearScore2.zip`).
 
 ### Next
 

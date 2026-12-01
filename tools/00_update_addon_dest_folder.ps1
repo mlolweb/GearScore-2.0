@@ -83,7 +83,7 @@ Write-Host "Syncing:"
 Write-Host "  Source: $Source"
 Write-Host "  Dest:   $Dest"
 
-$robolog = & robocopy $Source $Dest /MIR /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /XF ExtraFuncs.lua 2>&1
+$robolog = & robocopy $Source $Dest /MIR /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /XF ExtraFuncs.lua README.txt 2>&1
 $code = $LASTEXITCODE
 
 if ($robolog) {
@@ -98,11 +98,13 @@ if (-not (Test-Path -LiteralPath $Dest -PathType Container)) {
     Write-Fail "Destination folder missing after sync: $Dest"
 }
 
-# Ensure ExtraFuncs.lua is not installed (embedded only).
-$efDest = Join-Path $Dest "ExtraFuncs.lua"
-if (Test-Path -LiteralPath $efDest) {
-    Remove-Item -LiteralPath $efDest -Force
-    Write-Host "Removed ExtraFuncs.lua from install folder (embedded in GearScore2.lua)"
+# Ensure source-only files are not installed.
+foreach ($exclude in @("ExtraFuncs.lua", "README.txt")) {
+    $p = Join-Path $Dest $exclude
+    if (Test-Path -LiteralPath $p) {
+        Remove-Item -LiteralPath $p -Force
+        Write-Host "Removed $exclude from install folder"
+    }
 }
 
 $legacyExtra = Join-Path $AddOnsRoot "ExtraFuncs"
@@ -121,9 +123,13 @@ foreach ($stray in @("DuelPopup.lua")) {
 
 # Build shareable zip (Interface\AddOns\GearScore2 layout).
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
-$zipPath = Join-Path $ReleaseDir "GearScore2-1.0.0.zip"
+$zipPath = Join-Path $ReleaseDir "GearScore2.zip"
 if (Test-Path -LiteralPath $zipPath) {
     Remove-Item -LiteralPath $zipPath -Force
+}
+$legacyZip = Join-Path $ReleaseDir "GearScore2-1.0.0.zip"
+if (Test-Path -LiteralPath $legacyZip) {
+    Remove-Item -LiteralPath $legacyZip -Force
 }
 $stage = Join-Path $ReleaseDir "_stage_GearScore2"
 if (Test-Path -LiteralPath $stage) {

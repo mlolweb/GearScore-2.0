@@ -211,29 +211,6 @@ frame:SetScript("OnUpdate", function(self, elapsed)
 	GS2.OnCacheUpdate(elapsed)
 end)
 
-SLASH_GEARSCORE21 = "/gs2"
-SLASH_GEARSCORE22 = "/gearscore2"
-SlashCmdList["GEARSCORE2"] = function(msg)
-	msg = strlower(strtrim(msg or ""))
-	if not GS2.IsRuntimeReady() then
-		print("GearScore2 - still starting up, try again in a moment.")
-		return
-	end
-	if msg == "cache" then
-		local entry = GS2.RequestUnitScore("player")
-		print(string.format(
-			"GearScore2 v%s - GS: %s  iLvl: %s  Res: %s",
-			GS2.VERSION,
-			tostring(entry and entry.gs),
-			tostring(entry and entry.ilvl),
-			tostring(entry and entry.resilience)
-		))
-		return
-	end
-	print("GearScore2 v" .. GS2.VERSION .. " - /gs2 cache")
-	print("Disable GearScoreLite to avoid double tooltip lines.")
-end
-
 -- GS2_EXTRAFUNCS_BEGIN
 -------------------------------------------------------------------------------
 -- GearScore2 ExtraFuncs.lua (source; embedded into GearScore2.lua on deploy)
