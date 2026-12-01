@@ -12,47 +12,44 @@ local lastAppliedGuid = nil
 local lastAppliedStatus = nil
 local lastAppliedGs = nil
 local lastAppliedIlvl = nil
+local lastAppliedRes = nil
 
 local string_find = string.find
+local string_gsub = string.gsub
+local string_format = string.format
+local tonumber = tonumber
 local UnitExists = UnitExists
 local UnitIsPlayer = UnitIsPlayer
 local UnitGUID = UnitGUID
 local IsEquippableItem = IsEquippableItem
 
 local extrasBuf = {}
+local resExtrasBuf = {}
+
+-- Label color for "GearScore:" / "Resilience:" (light blue).
+local LABEL_COL = "|cff66ccff"
+local LABEL_END = "|r"
 
 local function gray()
 	return 0.5, 0.5, 0.5
 end
 
--- Find GearScore: lines; reuse extrasBuf (wiped) to avoid allocs.
-local function findGearScoreLines(tooltip)
-	local tipName = tooltip:GetName()
-	local firstLeft, firstRight
-	for i = 1, #extrasBuf do
-		extrasBuf[i] = nil
-	end
-	local extraCount = 0
-	local n = tooltip:NumLines() or 0
-	for i = 1, n do
-		local left = _G[tipName .. "TextLeft" .. i]
-		local text = left and left:GetText()
-		if text and string_find(text, "^GearScore:", 1, false) then
-			if not firstLeft then
-				firstLeft = left
-				firstRight = _G[tipName .. "TextRight" .. i]
-			else
-				extraCount = extraCount + 1
-				extrasBuf[extraCount] = i
-			end
-		end
-	end
-	return firstLeft, firstRight, tipName, extraCount
+local function rgbHex(r, g, b)
+	return string_format("%02x%02x%02x", (r or 1) * 255 + 0.5, (g or 1) * 255 + 0.5, (b or 1) * 255 + 0.5)
 end
 
-local function clearExtraGearScoreLines(tipName, extraCount)
-	for i = 1, extraCount do
-		local idx = extrasBuf[i]
+local function stripColors(text)
+	if not text then
+		return ""
+	end
+	text = string_gsub(text, "|c%x%x%x%x%x%x%x%x", "")
+	text = string_gsub(text, "|r", "")
+	return text
+end
+
+local function clearLineIndexes(tipName, buf, count)
+	for i = 1, count do
+		local idx = buf[i]
 		local left = _G[tipName .. "TextLeft" .. idx]
 		local right = _G[tipName .. "TextRight" .. idx]
 		if left then
@@ -66,9 +63,63 @@ local function clearExtraGearScoreLines(tipName, extraCount)
 	end
 end
 
+-- Find first line whose plain text starts with label; stash duplicates in buf.
+local function findPrefixedLines(tooltip, prefix, buf)
+	local tipName = tooltip:GetName()
+	local firstLeft, firstRight
+	for i = 1, #buf do
+		buf[i] = nil
+	end
+	local extraCount = 0
+	local n = tooltip:NumLines() or 0
+	for i = 1, n do
+		local left = _G[tipName .. "TextLeft" .. i]
+		local text = left and left:GetText()
+		local plain = stripColors(text)
+		if plain ~= "" and string_find(plain, prefix, 1, true) == 1 then
+			if not firstLeft then
+				firstLeft = left
+				firstRight = _G[tipName .. "TextRight" .. i]
+			else
+				extraCount = extraCount + 1
+				buf[extraCount] = i
+			end
+		end
+	end
+	return firstLeft, firstRight, tipName, extraCount
+end
+
+local function hideUnitTipSeparator(tooltip)
+	if tooltip and tooltip.gs2Sep then
+		tooltip.gs2Sep:Hide()
+	end
+end
+
+-- Thin rule above the GearScore line (tooltip "hr").
+local function showUnitTipSeparator(tooltip, gsLeft)
+	if not tooltip or not gsLeft then
+		return
+	end
+	if not tooltip.gs2Sep then
+		local tex = tooltip:CreateTexture(nil, "ARTWORK")
+		tex:SetTexture("Interface\\Buttons\\WHITE8X8")
+		tex:SetHeight(1)
+		tex:SetVertexColor(0.55, 0.55, 0.60, 0.85)
+		tooltip.gs2Sep = tex
+	end
+	local tex = tooltip.gs2Sep
+	tex:ClearAllPoints()
+	tex:SetPoint("LEFT", tooltip, "LEFT", 8, 0)
+	tex:SetPoint("RIGHT", tooltip, "RIGHT", -8, 0)
+	tex:SetPoint("BOTTOM", gsLeft, "TOP", 0, 3)
+	tex:Show()
+end
+
 local function applyUnitScoreLine(tooltip, entry, status)
-	local leftText, rightText, r, g, b
+	local leftText, rightText
+	local r, g, b = gray()
 	local st = status or (entry and entry.status)
+	local res = 0
 
 	-- Prefer a ready cached score even if a transient status sneaks through.
 	if entry and entry.status == "ready" and entry.gs ~= nil and (st == "oor" or st == "failed" or st == "loading") then
@@ -78,54 +129,87 @@ local function applyUnitScoreLine(tooltip, entry, status)
 	if st == "ready" and entry then
 		local gs = entry.gs or 0
 		local ilvl = entry.ilvl or 0
-		leftText = "GearScore: " .. gs
-		rightText = "(iLevel: " .. ilvl .. ")"
+		res = tonumber(entry.resilience) or 0
 		r, g, b = GS2.GetQualityRGB(gs)
+		local val = "|cff" .. rgbHex(r, g, b)
+		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. val .. gs .. LABEL_END
+		rightText = val .. "(iLevel: " .. ilvl .. ")" .. LABEL_END
 	elseif st == "oor" or (entry and entry.reason == "oor") then
-		leftText = "GearScore: " .. (GS2.OOR_TEXT or "...out of range")
+		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. (GS2.OOR_TEXT or "...out of range")
 		rightText = ""
-		r, g, b = gray()
 	elseif st == "loading" or st == "starting" then
-		leftText = "GearScore: " .. GS2.LOADING_TEXT
+		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. GS2.LOADING_TEXT
 		rightText = ""
-		r, g, b = gray()
 	else
-		leftText = "GearScore: N/A"
+		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " N/A"
 		rightText = "(iLevel: N/A)"
-		r, g, b = gray()
 	end
 
-	local left, right, tipName, extraCount = findGearScoreLines(tooltip)
+	local left, right, tipName, extraCount = findPrefixedLines(tooltip, "GearScore:", extrasBuf)
 	if extraCount > 0 then
-		clearExtraGearScoreLines(tipName, extraCount)
+		clearLineIndexes(tipName, extrasBuf, extraCount)
 	end
 
 	if left then
 		left:SetText(leftText)
-		left:SetTextColor(r, g, b)
+		left:SetTextColor(1, 1, 1)
 		left:Show()
 		if right then
 			right:SetText(rightText)
-			right:SetTextColor(r, g, b)
+			right:SetTextColor(1, 1, 1)
 			right:Show()
 		end
 	else
-		tooltip:AddDoubleLine(leftText, rightText, r, g, b, r, g, b)
+		-- Spacer line so the rule has room above GearScore.
+		tooltip:AddLine(" ")
+		tooltip:AddDoubleLine(leftText, rightText, 1, 1, 1, 1, 1, 1)
+		left = select(1, findPrefixedLines(tooltip, "GearScore:", extrasBuf))
+	end
+
+	showUnitTipSeparator(tooltip, left)
+
+	-- Resilience below GearScore when > 0 (player mouseover / unit tips only).
+	local resLeft, resRight, resTipName, resExtra = findPrefixedLines(tooltip, "Resilience:", resExtrasBuf)
+	if resExtra > 0 then
+		clearLineIndexes(resTipName, resExtrasBuf, resExtra)
+	end
+	if st == "ready" and res > 0 then
+		local resText = LABEL_COL .. "Resilience:" .. LABEL_END .. " " .. res
+		if resLeft then
+			resLeft:SetText(resText)
+			resLeft:SetTextColor(1, 1, 1)
+			resLeft:Show()
+			if resRight then
+				resRight:SetText(nil)
+				resRight:Hide()
+			end
+		else
+			tooltip:AddLine(resText, 1, 1, 1)
+		end
+	elseif resLeft then
+		resLeft:SetText(nil)
+		resLeft:Hide()
+		if resRight then
+			resRight:SetText(nil)
+			resRight:Hide()
+		end
 	end
 end
 
-local function setLastApplied(guid, status, gs, ilvl)
+local function setLastApplied(guid, status, gs, ilvl, res)
 	lastAppliedGuid = guid
 	lastAppliedStatus = status
 	lastAppliedGs = gs
 	lastAppliedIlvl = ilvl
+	lastAppliedRes = res
 end
 
-local function isSameApplied(guid, status, gs, ilvl)
+local function isSameApplied(guid, status, gs, ilvl, res)
 	return lastAppliedGuid == guid
 		and lastAppliedStatus == status
 		and lastAppliedGs == gs
 		and lastAppliedIlvl == ilvl
+		and lastAppliedRes == res
 end
 
 function GS2.GetTooltipUnitGuid()
@@ -180,7 +264,8 @@ function GS2.OnTargetChanged()
 			targetGuid,
 			status or (entry and entry.status),
 			entry and entry.gs,
-			entry and entry.ilvl
+			entry and entry.ilvl,
+			entry and entry.resilience
 		)
 		if status == "ready" or (entry and entry.status == "ready") then
 			GameTooltip:Show()
@@ -201,12 +286,12 @@ function GS2.HookSetUnit(tooltip)
 	local name, unit = tooltip:GetUnit()
 	if not name or not unit or not UnitExists(unit) then
 		tooltipUnitGuid = nil
-		setLastApplied(nil, nil, nil, nil)
+		setLastApplied(nil, nil, nil, nil, nil)
 		return
 	end
 	if not UnitIsPlayer(unit) then
 		tooltipUnitGuid = nil
-		setLastApplied(nil, nil, nil, nil)
+		setLastApplied(nil, nil, nil, nil, nil)
 		return
 	end
 
@@ -219,7 +304,8 @@ function GS2.HookSetUnit(tooltip)
 		tooltipUnitGuid,
 		status or (entry and entry.status),
 		entry and entry.gs,
-		entry and entry.ilvl
+		entry and entry.ilvl,
+		entry and entry.resilience
 	)
 	hookBusy = false
 end
@@ -246,12 +332,12 @@ local function refreshUnitTooltipIfNeeded(guid, entry)
 		return
 	end
 
-	if isSameApplied(guid, entry.status, entry.gs, entry.ilvl) then
+	if isSameApplied(guid, entry.status, entry.gs, entry.ilvl, entry.resilience) then
 		return
 	end
 
 	applyUnitScoreLine(GameTooltip, entry, entry.status)
-	setLastApplied(guid, entry.status, entry.gs, entry.ilvl)
+	setLastApplied(guid, entry.status, entry.gs, entry.ilvl, entry.resilience)
 	GameTooltip:Show()
 end
 
@@ -275,9 +361,9 @@ function GS2.HookItem(tooltip)
 	end
 
 	-- Score the tip's own GetItem link (same item Blizzard shows). No SetInventoryItem.
-	local left, right, tipName, extraCount = findGearScoreLines(tooltip)
+	local left, right, tipName, extraCount = findPrefixedLines(tooltip, "GearScore:", extrasBuf)
 	if extraCount > 0 then
-		clearExtraGearScoreLines(tipName, extraCount)
+		clearLineIndexes(tipName, extrasBuf, extraCount)
 	end
 
 	local ItemScore, ItemLevel, _, Red, Green, Blue = GS2.GetItemScore(ItemLink)
@@ -325,8 +411,9 @@ function GS2.InitTooltips()
 	end
 	-- No SetInventoryItem → NotifyInspect hook (raced Blizzard Inspect and emptied slot tips).
 
-	GameTooltip:HookScript("OnHide", function()
+	GameTooltip:HookScript("OnHide", function(tip)
 		tooltipUnitGuid = nil
-		setLastApplied(nil, nil, nil, nil)
+		setLastApplied(nil, nil, nil, nil, nil)
+		hideUnitTipSeparator(tip)
 	end)
 end

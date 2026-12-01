@@ -92,17 +92,27 @@ local SCALE = 1.8618
 local floor = floor
 local GetItemInfo = GetItemInfo
 local GetInventoryItemLink = GetInventoryItemLink
+local GetItemStats = GetItemStats
 local UnitExists = UnitExists
 local UnitGUID = UnitGUID
 local UnitIsPlayer = UnitIsPlayer
 local UnitClass = UnitClass
 local UnitName = UnitName
+local UnitBuff = UnitBuff
 local string_find = string.find
 local string_match = string.match
+local string_upper = string.upper
+local string_lower = string.lower
 local tonumber = tonumber
 local type = type
+local pairs = pairs
+local ipairs = ipairs
+local pcall = pcall
 local CreateFrame = CreateFrame
 local UIParent = UIParent
+local wipe = wipe
+
+local statsBuf = {}
 
 local ItemTypes = GS2.ItemTypes
 local Formula = GS2.Formula
@@ -257,54 +267,6 @@ function GS2.GetSlotScoreLink(unit, slot)
 	return GS2.GetRememberedSlotTipLink(unit, slot) or GetInventoryItemLink(unit, slot)
 end
 
-function GS2.GetSlotItemSources(unit, slot)
-	local tipLink = GS2.GetRememberedSlotTipLink(unit, slot)
-	local link = GetInventoryItemLink(unit, slot)
-	return {
-		linkId = GS2.ParseItemId(link),
-		link = link,
-		tipId = GS2.ParseItemId(tipLink),
-		tipLink = tipLink,
-	}
-end
-
-function GS2.DebugDumpSlotSources(unit, tag)
-	if not unit or not UnitExists(unit) then
-		return
-	end
-	local chat = DEFAULT_CHAT_FRAME
-	if not chat then
-		return
-	end
-	local gs, ilvl = GS2.GetScore(UnitName(unit), unit)
-	chat:AddMessage(string.format(
-		"|cff66ccffGS2 dump|r %s tag=%s GetScore GS=%s iLvl=%s",
-		UnitName(unit) or "?",
-		tostring(tag or ""),
-		tostring(gs),
-		tostring(ilvl)
-	))
-	for slot = 1, 18 do
-		if slot ~= 4 then
-			local src = GS2.GetSlotItemSources(unit, slot)
-			local chosen = GS2.GetSlotScoreLink(unit, slot)
-			local score, sIlvl = -1, 0
-			if chosen then
-				score, sIlvl = GS2.GetItemScore(chosen, true)
-			end
-			chat:AddMessage(string.format(
-				"|cffaaaaaaGS2|r s%02d linkId=%s tipCache=%s chose=%s ilvl=%s score=%s",
-				slot,
-				tostring(src.linkId or "-"),
-				tostring(src.tipId or "-"),
-				tostring(GS2.ParseItemId(chosen) or "-"),
-				tostring(sIlvl or 0),
-				tostring(score)
-			))
-		end
-	end
-end
-
 -- Lite GetQuality return order (quirky locals); callers unpack as Red, Blue, Green.
 function GS2.GetQuality(ItemScore)
 	if ItemScore > 5999 then
@@ -326,8 +288,16 @@ function GS2.GetQuality(ItemScore)
 end
 
 -- Correct RGB for SetTextColor / AddDoubleLine (matches Lite call-site unpacking).
+-- Slight lift toward white so dark legendaries stay readable on tooltips.
 function GS2.GetQualityRGB(score)
 	local Red, Blue, Green = GS2.GetQuality(score)
+	local lift = 0.22
+	Red = (Red or 0) + (1 - (Red or 0)) * lift
+	Green = (Green or 0) + (1 - (Green or 0)) * (lift * 0.85)
+	Blue = (Blue or 0) + (1 - (Blue or 0)) * (lift * 0.85)
+	if Red > 1 then Red = 1 end
+	if Green > 1 then Green = 1 end
+	if Blue > 1 then Blue = 1 end
 	return Red, Green, Blue
 end
 
@@ -406,14 +376,174 @@ function GS2.GetItemScore(ItemLink, skipColor)
 	return -1, ItemLevel, 50, 1, 1, 1, PVPScore, ItemEquipLoc, 1
 end
 
+-- Resilience from GetItemStats (base + gems + enchants + socket bonus when present in link).
+local function itemResilienceFromStats(link)
+	if not link or not GetItemStats then
+		return 0
+	end
+	if wipe then
+		wipe(statsBuf)
+	else
+		for k in pairs(statsBuf) do
+			statsBuf[k] = nil
+		end
+	end
+	local stats = GetItemStats(link, statsBuf) or statsBuf
+	if not stats then
+		return 0
+	end
+	local sum = 0
+	local v = stats.ITEM_MOD_RESILIENCE_RATING_SHORT or stats.ITEM_MOD_RESILIENCE_RATING
+		or stats["ITEM_MOD_RESILIENCE_RATING_SHORT"] or stats["ITEM_MOD_RESILIENCE_RATING"]
+	if v then
+		sum = tonumber(v) or 0
+	else
+		for k, val in pairs(stats) do
+			if type(k) == "string" and string_find(string_upper(k), "RESILIENCE", 1, true) then
+				sum = sum + (tonumber(val) or 0)
+			end
+		end
+	end
+	return sum
+end
+
+local function tipLeftText(tip, i)
+	local fs = _G[tip:GetName() .. "TextLeft" .. i]
+	return fs and fs:GetText() or nil
+end
+
+-- Cached SetHyperlink parse (set name / set resilience bonuses / tip item sum). Keyed by full link.
+local resTipCache = {}
+
+local function scanItemResilienceTipCached(link)
+	local cached = resTipCache[link]
+	if cached then
+		return cached
+	end
+	local tip = getScanTip()
+	tip:SetOwner(UIParent, "ANCHOR_NONE")
+	tip:ClearLines()
+	pcall(tip.SetHyperlink, tip, link)
+
+	local itemSum = 0
+	local setName = nil
+	local bonuses = {}
+	local n = tip:NumLines() or 0
+	for i = 1, n do
+		local text = tipLeftText(tip, i)
+		if text then
+			local name = string_match(text, "^(.+) %(%d+/%d+%)$")
+			if name and not string_find(text, "^%(") then
+				setName = name
+			end
+
+			local need, amt = string_match(text, "^%((%d+)%)%s*Set:.-(%d+)%s+[Rr]esilience")
+			if not amt then
+				amt = string_match(text, "^Set:%s*%+?(%d+)%s+[Rr]esilience")
+				if amt and setName then
+					need = need or "2"
+				end
+			end
+			if need and amt then
+				bonuses[#bonuses + 1] = { pieces = tonumber(need), amount = tonumber(amt) }
+			elseif not string_find(text, "Set:") then
+				local a = string_match(text, "%+(%d+)%s+[Rr]esilience")
+					or string_match(text, "[Rr]esilience [Rr]ating by (%d+)")
+					or string_match(text, "[Ii]mproves.-[Rr]esilience.-(%d+)")
+				if a then
+					itemSum = itemSum + (tonumber(a) or 0)
+				end
+			end
+		end
+	end
+	tip:Hide()
+
+	cached = { itemSum = itemSum, setName = setName, bonuses = bonuses }
+	resTipCache[link] = cached
+	return cached
+end
+
+-- Stats for item/gems; one cached tip parse for set bonuses (avoid 17x SetHyperlink every score).
+local function itemResilience(link, setInfo)
+	local fromStats = itemResilienceFromStats(link)
+	local tipData = scanItemResilienceTipCached(link)
+	local fromTip = tipData.itemSum or 0
+
+	if tipData.setName then
+		local list = setInfo[tipData.setName]
+		if not list then
+			list = { count = 0, bonuses = {} }
+			setInfo[tipData.setName] = list
+		end
+		list.count = list.count + 1
+		for _, b in ipairs(tipData.bonuses or {}) do
+			local exists = false
+			for _, have in ipairs(list.bonuses) do
+				if have.pieces == b.pieces and have.amount == b.amount then
+					exists = true
+					break
+				end
+			end
+			if not exists then
+				list.bonuses[#list.bonuses + 1] = b
+			end
+		end
+	end
+
+	if fromTip > fromStats then
+		return fromTip
+	end
+	return fromStats
+end
+
+local function setBonusResilience(setInfo)
+	local sum = 0
+	for _, info in pairs(setInfo) do
+		local count = info.count or 0
+		for _, b in ipairs(info.bonuses or {}) do
+			if count >= (b.pieces or 0) then
+				sum = sum + (b.amount or 0)
+			end
+		end
+	end
+	return sum
+end
+
+-- Buffs that grant resilience — name match only (no per-buff SetUnitBuff tip scans).
+local function auraResilience(unit)
+	if not unit or not UnitExists(unit) then
+		return 0
+	end
+	local sum = 0
+	local i = 1
+	while i <= 40 do
+		local name = UnitBuff(unit, i)
+		if not name then
+			break
+		end
+		if name == "Lesser Flask of Toughness" then
+			sum = sum + 50
+		elseif name == "Flask of Toughness" then
+			sum = sum + 50
+		elseif name == "Elixir of Ironskin" then
+			sum = sum + 20
+		end
+		i = i + 1
+	end
+	return sum
+end
+
+-- Returns gs, avgIlvl, resilienceSum (one inventory/tip-cache pass).
 function GS2.GetScore(Name, Target)
 	if not UnitIsPlayer(Target) then
-		return nil, nil
+		return nil, nil, nil
 	end
 	local _, PlayerEnglishClass = UnitClass(Target)
 	local GearScore = 0
 	local ItemCount = 0
 	local LevelTotal = 0
+	local Resilience = 0
+	local setInfo = {}
 	local TitanGrip = 1
 	local playerName = UnitName("player")
 
@@ -440,6 +570,7 @@ function GS2.GetScore(Name, Target)
 			GearScore = GearScore + TempScore * TitanGrip
 			ItemCount = ItemCount + 1
 			LevelTotal = LevelTotal + (ItemLevel or 0)
+			Resilience = Resilience + itemResilience(ohLink, setInfo)
 		end
 	end
 
@@ -461,18 +592,21 @@ function GS2.GetScore(Name, Target)
 					GearScore = GearScore + TempScore
 					ItemCount = ItemCount + 1
 					LevelTotal = LevelTotal + (ItemLevel or 0)
+					Resilience = Resilience + itemResilience(ItemLink, setInfo)
 				end
 			end
 		end
 	end
 
+	Resilience = Resilience + setBonusResilience(setInfo) + auraResilience(Target)
+
 	if (GearScore <= 0) and (Name ~= playerName) then
-		return 0, 0
+		return 0, 0, floor(Resilience)
 	elseif (Name == playerName) and (GearScore <= 0) then
 		GearScore = 0
 	end
 	if ItemCount == 0 then
-		return floor(GearScore), 0
+		return floor(GearScore), 0, floor(Resilience)
 	end
-	return floor(GearScore), floor(LevelTotal / ItemCount)
+	return floor(GearScore), floor(LevelTotal / ItemCount), floor(Resilience)
 end

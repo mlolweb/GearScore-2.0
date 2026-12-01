@@ -110,6 +110,25 @@ Notable wins:
    - Hunter / Titan Grip sanity vs Lite on same gear.
    - `/gs2 cache` prints your score.
 
+### 2026-12-01 — GEA-4 ExtraFuncs duel popup (implemented)
+
+- `ExtraFuncs.lua` lives **inside** `GearScore2\` and is loaded from `GearScore2.toc` (not a separate addon).
+- GearScore2: `GetScore` sums resilience in the same slot pass; cache stores `entry.resilience`; `SCORING_REVISION = 16`.
+- Duel `DUEL_REQUESTED` popup: GS (cache/`...` + gradient), Resilience, icons 13/14/16 (blank if empty; hover tip via hyperlink when Inspect open), labels under Accept/Decline, auto-grow/restore height.
+- Deploy script syncs **GearScore2 only** (and removes any leftover `AddOns\ExtraFuncs`).
+- Plan: Project store `docs/extrafuncs-duel-popup-plan.md`.
+
+### 2026-12-01 — Duel popup chrome not showing (fix)
+
+- Cause: panel was anchored below Accept/Decline while buttons sit on the popup bottom edge → content clipped off-frame; event-only attach could race `StaticPopup_Show`.
+- Fix: grow popup, lift buttons, place panel in bottom space; hook `StaticPopup_Show` + wrap `StaticPopupDialogs["DUEL_REQUESTED"].OnShow` (no HookScript OnShow — errors if missing in 3.3.5); paint `...` immediately; temp `GS2.EF_DEBUG` chat prints on load/attach.
+- TOC: `ExtraFuncs.lua` last after core.
+- FrameXML.log: `Error loading ExtraFuncs.lua` — this client rejects **any new TOC .lua file** (even a 2-line stub; same for `DuelPopup.lua`). `loadfile` is also nil in the sandbox (caused the in-game error at GearScore2.lua:113).
+- Fix: keep editable `ExtraFuncs.lua` on disk; deploy script embeds it into `GearScore2.lua` between `GS2_EXTRAFUNCS_BEGIN/END`; TOC lists only the original 5 lua files. No FrameXML GearScore2 error after reload.
+- Polish: icons 26px (−20%), ±5px icon-row margins, higher bottom pad so icons sit inside border; removed EF debug chat / redundant re-attach noise.
+- Ship 1.0.0: stripped dump/debug slash paths; ExtraFuncs embedded-only in install; README.txt; release zip via deploy (`dist\GearScore2-1.0.0.zip`).
+
 ### Next
 
-- In-game manual test matrix; tune nearby load if cities stutter.
+- GEA-2: in-game manual test matrix; tune nearby load if cities stutter.
+- GEA-4: in-game duel smoke (cold/warm cache, empty trinket, Inspect open, Accept/Decline cleanup).

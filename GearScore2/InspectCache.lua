@@ -8,17 +8,16 @@ GearScore2 = GS2
 
 -- Locked knobs
 GS2.CACHE_TTL = 5 * 60
-GS2.NEARBY_MAX = 5
-GS2.NEARBY_RESCAN = 2
+-- Warm-up: keep tiny — mouseover/Inspect are the hot paths (resilience tip-scan is costly).
+GS2.NEARBY_MAX = 1
+GS2.NEARBY_RESCAN = 12
 GS2.QUEUE_CAP = 10
 GS2.RETRY_BACKOFF_MIN = 5
 GS2.RETRY_BACKOFF_MAX = 10
 GS2.INSPECT_POLL_TRIES = 8
 GS2.INSPECT_TIMEOUT = 4
 -- Bump when slot/tooltip item resolution changes (invalidates prior GUID scores).
-GS2.SCORING_REVISION = 15
--- Manual /gs2 dump only (default off).
-GS2.DEBUG_TRANSMOG_DUMP = false
+GS2.SCORING_REVISION = 18
 
 -- Loading placeholder on tooltips / overlays
 GS2.LOADING_TEXT = "..."
@@ -175,9 +174,11 @@ end
 
 -- One hidden pass + optional spaced follow-up (not a per-tick loop).
 local pendingSlotCapture = nil -- { unit, guid, at, tries, maxTries, prevGs, prevIlvl }
-local RETRY_SPACING = 0.75
+-- First→second tip/GS update (~0.1s).
+local CONFIRM_FOLLOWUP = 0.1
+local RETRY_SPACING = 0.1
 local RETRY_MAX = 3
-local INSPECT_FOLLOWUP = 0.2
+local INSPECT_FOLLOWUP = 0.1
 -- Inspect open: wait for Blizzard links without touching the buffer; poll tight, bail brief.
 local INSPECT_LINK_POLL = 0.02
 local INSPECT_LINK_WAIT_MAX = 1.25
@@ -237,9 +238,9 @@ function GS2.ScheduleSlotTipCapture(unit, delay, fresh)
 	local entry = scoreUnitToCache(unit, guid)
 	refreshOverlaysForGuid(guid)
 
-	local spacing = delay or RETRY_SPACING
-	if spacing < 0.5 then
-		spacing = RETRY_SPACING
+	local spacing = delay or CONFIRM_FOLLOWUP
+	if spacing < CONFIRM_FOLLOWUP then
+		spacing = CONFIRM_FOLLOWUP
 	end
 	scheduleFollowUp(unit, guid, entry, spacing, 0, RETRY_MAX)
 	return entry
@@ -556,7 +557,7 @@ end
 
 scoreUnitToCache = function(unit, guid)
 	local name = UnitName(unit) or (cache[guid] and cache[guid].name) or "?"
-	local gs, ilvl = GS2.GetScore(name, unit)
+	local gs, ilvl, resilience = GS2.GetScore(name, unit)
 	if gs == nil then
 		return nil
 	end
@@ -567,6 +568,7 @@ scoreUnitToCache = function(unit, guid)
 	end
 	entry.gs = gs or 0
 	entry.ilvl = ilvl or 0
+	entry.resilience = resilience or 0
 	entry.time = now()
 	entry.status = "ready"
 	entry.name = name
@@ -662,7 +664,7 @@ local function finishInFlightSuccess(unit, guid, epoch)
 		-- Mouseover during Inspect: score from inv links only (no SetInventoryItem), then restore.
 		entry = scoreUnitToCache(unit, guid)
 	elseif GS2.ScheduleSlotTipCapture then
-		GS2.ScheduleSlotTipCapture(unit, 0.15, true)
+		GS2.ScheduleSlotTipCapture(unit, CONFIRM_FOLLOWUP, true)
 		entry = cache[guid]
 	else
 		entry = scoreUnitFromSlotTips(unit, guid, true)
@@ -1321,23 +1323,17 @@ local function considerNearby(unit, prio)
 end
 
 local function enqueueNearby()
+	if GS2.NEARBY_MAX <= 0 then
+		return
+	end
 	if #queue >= GS2.QUEUE_CAP and inFlight then
 		return
 	end
 	nearbyAdded = 0
+	-- Only explicit interest units — no nameplate sweep (was a major warm-up cost).
+	considerNearby("mouseover", PRIORITY_MOUSEOVER)
 	considerNearby("target", PRIORITY_NEARBY)
 	considerNearby("focus", PRIORITY_NEARBY)
-	considerNearby("mouseover", PRIORITY_MOUSEOVER)
-
-	-- nameplate tokens (some 3.3.5 backports); bail if none present.
-	if UnitExists("nameplate1") then
-		for i = 1, 40 do
-			if nearbyAdded >= GS2.NEARBY_MAX then
-				break
-			end
-			considerNearby("nameplate" .. i, PRIORITY_NEARBY)
-		end
-	end
 	-- Group members already covered by enqueueGroup in the same tick.
 end
 
@@ -1361,10 +1357,14 @@ function GS2.OnCacheUpdate(elapsed)
 		observePollElapsed = 0
 	end
 
+	-- Second GS/tip pass: poll every frame once scheduled (due at ~0.1s).
+	if pendingSlotCapture then
+		pollPendingSlotCapture()
+	end
+
 	processElapsed = processElapsed + elapsed
 	if processElapsed >= 0.1 then
 		processElapsed = 0
-		pollPendingSlotCapture()
 		if observe or inFlight or #queue > 0 or pendingInspectRestore then
 			GS2.ProcessQueue()
 		end
