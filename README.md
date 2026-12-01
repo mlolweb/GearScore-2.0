@@ -6,7 +6,7 @@
 
 **GearScore 2.0** 
 
-**Improved & optimized** addon **replacing **GearScoreLite.
+**Improved & optimized** addon **replacing** GearScoreLite.
 
 :white_check_mark: **Fixed:** 
 
@@ -14,7 +14,7 @@
 - While inspecting a player it will no longer show gear/talents of mouseover-targets instead.
 - No more flickering of GearScore results on tooltip.
 
-:heavy_plus_sign: **Extra: **
+:heavy_plus_sign: **Extra:**
 
 - (PvP) If players have Resilience it will show on tooltip.
 - (PvP) Duel requests will show GearScore, Resilience and icons for both trinkets and main-hand weapon of the challenger.
