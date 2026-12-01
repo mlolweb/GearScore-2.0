@@ -1,0 +1,478 @@
+-------------------------------------------------------------------------------
+-- GearScore2 — Score.lua
+-- Exact port of GearScoreLite v1.84 formula, slot tables, and quality colors.
+-------------------------------------------------------------------------------
+
+local GS2 = GearScore2 or {}
+GearScore2 = GS2
+
+GS2.ItemTypes = {
+	["INVTYPE_RELIC"] = { SlotMOD = 0.3164, ItemSlot = 18, Enchantable = false },
+	["INVTYPE_TRINKET"] = { SlotMOD = 0.5625, ItemSlot = 33, Enchantable = false },
+	["INVTYPE_2HWEAPON"] = { SlotMOD = 2.000, ItemSlot = 16, Enchantable = true },
+	["INVTYPE_WEAPONMAINHAND"] = { SlotMOD = 1.0000, ItemSlot = 16, Enchantable = true },
+	["INVTYPE_WEAPONOFFHAND"] = { SlotMOD = 1.0000, ItemSlot = 17, Enchantable = true },
+	["INVTYPE_RANGED"] = { SlotMOD = 0.3164, ItemSlot = 18, Enchantable = true },
+	["INVTYPE_THROWN"] = { SlotMOD = 0.3164, ItemSlot = 18, Enchantable = false },
+	["INVTYPE_RANGEDRIGHT"] = { SlotMOD = 0.3164, ItemSlot = 18, Enchantable = false },
+	["INVTYPE_SHIELD"] = { SlotMOD = 1.0000, ItemSlot = 17, Enchantable = true },
+	["INVTYPE_WEAPON"] = { SlotMOD = 1.0000, ItemSlot = 36, Enchantable = true },
+	["INVTYPE_HOLDABLE"] = { SlotMOD = 1.0000, ItemSlot = 17, Enchantable = false },
+	["INVTYPE_HEAD"] = { SlotMOD = 1.0000, ItemSlot = 1, Enchantable = true },
+	["INVTYPE_NECK"] = { SlotMOD = 0.5625, ItemSlot = 2, Enchantable = false },
+	["INVTYPE_SHOULDER"] = { SlotMOD = 0.7500, ItemSlot = 3, Enchantable = true },
+	["INVTYPE_CHEST"] = { SlotMOD = 1.0000, ItemSlot = 5, Enchantable = true },
+	["INVTYPE_ROBE"] = { SlotMOD = 1.0000, ItemSlot = 5, Enchantable = true },
+	["INVTYPE_WAIST"] = { SlotMOD = 0.7500, ItemSlot = 6, Enchantable = false },
+	["INVTYPE_LEGS"] = { SlotMOD = 1.0000, ItemSlot = 7, Enchantable = true },
+	["INVTYPE_FEET"] = { SlotMOD = 0.75, ItemSlot = 8, Enchantable = true },
+	["INVTYPE_WRIST"] = { SlotMOD = 0.5625, ItemSlot = 9, Enchantable = true },
+	["INVTYPE_HAND"] = { SlotMOD = 0.7500, ItemSlot = 10, Enchantable = true },
+	["INVTYPE_FINGER"] = { SlotMOD = 0.5625, ItemSlot = 31, Enchantable = false },
+	["INVTYPE_CLOAK"] = { SlotMOD = 0.5625, ItemSlot = 15, Enchantable = true },
+	["INVTYPE_BODY"] = { SlotMOD = 0, ItemSlot = 4, Enchantable = false },
+}
+
+GS2.Formula = {
+	["A"] = {
+		[4] = { A = 91.4500, B = 0.6500 },
+		[3] = { A = 81.3750, B = 0.8125 },
+		[2] = { A = 73.0000, B = 1.0000 },
+	},
+	["B"] = {
+		[4] = { A = 26.0000, B = 1.2000 },
+		[3] = { A = 0.7500, B = 1.8000 },
+		[2] = { A = 8.0000, B = 2.0000 },
+		[1] = { A = 0.0000, B = 2.2500 },
+	},
+}
+
+GS2.Quality = {
+	[6000] = {
+		Red = { A = 0.94, B = 5000, C = 0.00006, D = 1 },
+		Green = { A = 0.47, B = 5000, C = 0.00047, D = -1 },
+		Blue = { A = 0, B = 0, C = 0, D = 0 },
+		Description = "Legendary",
+	},
+	[5000] = {
+		Red = { A = 0.69, B = 4000, C = 0.00025, D = 1 },
+		Green = { A = 0.28, B = 4000, C = 0.00019, D = 1 },
+		Blue = { A = 0.97, B = 4000, C = 0.00096, D = -1 },
+		Description = "Epic",
+	},
+	[4000] = {
+		Red = { A = 0.0, B = 3000, C = 0.00069, D = 1 },
+		Green = { A = 0.5, B = 3000, C = 0.00022, D = -1 },
+		Blue = { A = 1, B = 3000, C = 0.00003, D = -1 },
+		Description = "Superior",
+	},
+	[3000] = {
+		Red = { A = 0.12, B = 2000, C = 0.00012, D = -1 },
+		Green = { A = 1, B = 2000, C = 0.00050, D = -1 },
+		Blue = { A = 0, B = 2000, C = 0.001, D = 1 },
+		Description = "Uncommon",
+	},
+	[2000] = {
+		Red = { A = 1, B = 1000, C = 0.00088, D = -1 },
+		Green = { A = 1, B = 000, C = 0.00000, D = 0 },
+		Blue = { A = 1, B = 1000, C = 0.001, D = -1 },
+		Description = "Common",
+	},
+	[1000] = {
+		Red = { A = 0.55, B = 0, C = 0.00045, D = 1 },
+		Green = { A = 0.55, B = 0, C = 0.00045, D = 1 },
+		Blue = { A = 0.55, B = 0, C = 0.00045, D = 1 },
+		Description = "Trash",
+	},
+}
+
+local SCALE = 1.8618
+
+-- Hot-path locals (WoW globals → upvalues).
+local floor = floor
+local GetItemInfo = GetItemInfo
+local GetInventoryItemLink = GetInventoryItemLink
+local UnitExists = UnitExists
+local UnitGUID = UnitGUID
+local UnitIsPlayer = UnitIsPlayer
+local UnitClass = UnitClass
+local UnitName = UnitName
+local string_find = string.find
+local string_match = string.match
+local tonumber = tonumber
+local type = type
+local CreateFrame = CreateFrame
+local UIParent = UIParent
+
+local ItemTypes = GS2.ItemTypes
+local Formula = GS2.Formula
+local Quality = GS2.Quality
+
+-- Single shared source for item tips / Inspect overlay / mouseover:
+-- tip-cache from SetInventoryItem→GetItem (hidden scan tip, or live GameTooltip hover),
+-- else fall back to GetInventoryItemLink.
+local slotTipLinks = {}
+
+function GS2.ParseItemId(linkOrString)
+	if not linkOrString then
+		return nil
+	end
+	if type(linkOrString) == "number" then
+		return linkOrString
+	end
+	local id = string_match(linkOrString, "item:(%d+)")
+	return id and tonumber(id) or nil
+end
+
+-- Hidden only — never touch GameTooltip (steals/hides unit mouseover tips).
+local scanTip
+local function getScanTip()
+	if not scanTip then
+		scanTip = CreateFrame("GameTooltip", "GearScore2ScanTooltip", UIParent, "GameTooltipTemplate")
+		scanTip:SetOwner(UIParent, "ANCHOR_NONE")
+		scanTip:Hide()
+	end
+	return scanTip
+end
+
+function GS2.ClearSlotTipLinks(guid)
+	if guid then
+		slotTipLinks[guid] = nil
+	end
+end
+
+function GS2.RememberSlotTipLink(unit, slot, link)
+	if not unit or not slot or not link then
+		return
+	end
+	local guid = UnitGUID(unit)
+	if not guid then
+		return
+	end
+	local bySlot = slotTipLinks[guid]
+	if not bySlot then
+		bySlot = {}
+		slotTipLinks[guid] = bySlot
+	end
+	bySlot[slot] = link
+end
+
+function GS2.GetRememberedSlotTipLink(unit, slot)
+	local guid = unit and UnitGUID(unit)
+	if not guid then
+		return nil
+	end
+	local bySlot = slotTipLinks[guid]
+	return bySlot and bySlot[slot] or nil
+end
+
+function GS2.HasSlotTipLinkCache(unit)
+	local guid = unit and UnitGUID(unit)
+	local bySlot = guid and slotTipLinks[guid]
+	if not bySlot then
+		return false
+	end
+	for slot = 1, 18 do
+		if slot ~= 4 and bySlot[slot] then
+			return true
+		end
+	end
+	return false
+end
+
+local function readTipItemLink(tip)
+	if not tip then
+		return nil
+	end
+	local _, itemLink = tip:GetItem()
+	if itemLink then
+		return itemLink
+	end
+	return nil
+end
+
+-- One hidden-tooltip pass: SetInventoryItem→GetItem per equipped slot.
+-- overwrite=true replaces tip-cache entries; false only fills gaps (keeps hover remembers).
+-- Never touches GameTooltip.
+-- Never runs while Inspect UI is open — SetInventoryItem steals Blizzard's inspect buffer
+-- and leaves slot tips blank ("Legs") for seconds.
+function GS2.CaptureSlotTipLinks(unit, overwrite)
+	if GS2.IsRuntimeReady and not GS2.IsRuntimeReady() then
+		return false
+	end
+	if InspectFrame and InspectFrame:IsShown() then
+		return false
+	end
+	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
+		return false
+	end
+	local guid = UnitGUID(unit)
+	if not guid then
+		return false
+	end
+
+	local tip = getScanTip()
+	local bySlot = slotTipLinks[guid]
+	if not bySlot then
+		bySlot = {}
+		slotTipLinks[guid] = bySlot
+	end
+	local captured = 0
+
+	for slot = 1, 18 do
+		if slot ~= 4 then
+			tip:SetOwner(UIParent, "ANCHOR_NONE")
+			tip:ClearLines()
+			local hasItem = tip:SetInventoryItem(unit, slot)
+			if hasItem then
+				local itemLink = readTipItemLink(tip)
+				if itemLink then
+					if overwrite or not bySlot[slot] then
+						bySlot[slot] = itemLink
+					end
+					captured = captured + 1
+				end
+			end
+		end
+	end
+	tip:Hide()
+
+	return captured > 0
+end
+
+-- Fresh one-pass resweep (inspect ready / new NotifyInspect).
+function GS2.CaptureSlotTipLinksFresh(unit)
+	local guid = unit and UnitGUID(unit)
+	if guid then
+		slotTipLinks[guid] = nil
+	end
+	return GS2.CaptureSlotTipLinks(unit, true)
+end
+
+-- Tip-cache link (same GetItem as slot hover) else GetInventoryItemLink.
+function GS2.GetSlotScoreLink(unit, slot)
+	if not unit or not slot then
+		return nil
+	end
+	return GS2.GetRememberedSlotTipLink(unit, slot) or GetInventoryItemLink(unit, slot)
+end
+
+function GS2.GetSlotItemSources(unit, slot)
+	local tipLink = GS2.GetRememberedSlotTipLink(unit, slot)
+	local link = GetInventoryItemLink(unit, slot)
+	return {
+		linkId = GS2.ParseItemId(link),
+		link = link,
+		tipId = GS2.ParseItemId(tipLink),
+		tipLink = tipLink,
+	}
+end
+
+function GS2.DebugDumpSlotSources(unit, tag)
+	if not unit or not UnitExists(unit) then
+		return
+	end
+	local chat = DEFAULT_CHAT_FRAME
+	if not chat then
+		return
+	end
+	local gs, ilvl = GS2.GetScore(UnitName(unit), unit)
+	chat:AddMessage(string.format(
+		"|cff66ccffGS2 dump|r %s tag=%s GetScore GS=%s iLvl=%s",
+		UnitName(unit) or "?",
+		tostring(tag or ""),
+		tostring(gs),
+		tostring(ilvl)
+	))
+	for slot = 1, 18 do
+		if slot ~= 4 then
+			local src = GS2.GetSlotItemSources(unit, slot)
+			local chosen = GS2.GetSlotScoreLink(unit, slot)
+			local score, sIlvl = -1, 0
+			if chosen then
+				score, sIlvl = GS2.GetItemScore(chosen, true)
+			end
+			chat:AddMessage(string.format(
+				"|cffaaaaaaGS2|r s%02d linkId=%s tipCache=%s chose=%s ilvl=%s score=%s",
+				slot,
+				tostring(src.linkId or "-"),
+				tostring(src.tipId or "-"),
+				tostring(GS2.ParseItemId(chosen) or "-"),
+				tostring(sIlvl or 0),
+				tostring(score)
+			))
+		end
+	end
+end
+
+-- Lite GetQuality return order (quirky locals); callers unpack as Red, Blue, Green.
+function GS2.GetQuality(ItemScore)
+	if ItemScore > 5999 then
+		ItemScore = 5999
+	end
+	if not ItemScore then
+		return 0, 0, 0, "Trash"
+	end
+	for i = 0, 6 do
+		if (ItemScore > i * 1000) and (ItemScore <= ((i + 1) * 1000)) then
+			local band = Quality[(i + 1) * 1000]
+			local Red = band.Red.A + (((ItemScore - band.Red.B) * band.Red.C) * band.Red.D)
+			local Blue = band.Green.A + (((ItemScore - band.Green.B) * band.Green.C) * band.Green.D)
+			local Green = band.Blue.A + (((ItemScore - band.Blue.B) * band.Blue.C) * band.Blue.D)
+			return Red, Green, Blue, band.Description
+		end
+	end
+	return 0.1, 0.1, 0.1
+end
+
+-- Correct RGB for SetTextColor / AddDoubleLine (matches Lite call-site unpacking).
+function GS2.GetQualityRGB(score)
+	local Red, Blue, Green = GS2.GetQuality(score)
+	return Red, Green, Blue
+end
+
+function GS2.GetEnchantInfo(ItemLink, ItemEquipLoc)
+	local typeInfo = ItemEquipLoc and ItemTypes[ItemEquipLoc]
+	if not ItemLink or not typeInfo then
+		return 1
+	end
+	-- Same enchant field as Lite (item:id:enchant:...); avoid per-call temp table.
+	local enchant = string_match(ItemLink, "|Hitem:[^:]+:([^:]+):")
+	if not enchant then
+		local found, _, ItemSubString = string_find(ItemLink, "^|c%x+|H(.+)|h%[.*%]")
+		if found and ItemSubString then
+			enchant = string_match(ItemSubString, "^item:[^:]+:([^:]+)")
+		end
+	end
+	if (enchant == "0") and typeInfo.Enchantable then
+		local percent = (floor((-2 * typeInfo.SlotMOD) * 100) / 100)
+		return (1 + (percent / 100))
+	end
+	return 1
+end
+
+-- skipColor: aggregate GetScore path does not need quality RGB (tooltips still compute colors).
+function GS2.GetItemScore(ItemLink, skipColor)
+	local QualityScale = 1
+	local PVPScore = 0
+	local GearScore = 0
+	if not ItemLink then
+		return 0, 0
+	end
+	local ItemName, ItemLink2, ItemRarity, ItemLevel, ItemMinLevel, ItemType, ItemSubType, ItemStackCount, ItemEquipLoc = GetItemInfo(ItemLink)
+	ItemLink = ItemLink2 or ItemLink
+	if not ItemRarity or not ItemLevel then
+		return -1, ItemLevel or 0, 50, 1, 1, 1, PVPScore, ItemEquipLoc, 1
+	end
+	if ItemRarity == 5 then
+		QualityScale = 1.3
+		ItemRarity = 4
+	elseif ItemRarity == 1 then
+		QualityScale = 0.005
+		ItemRarity = 2
+	elseif ItemRarity == 0 then
+		QualityScale = 0.005
+		ItemRarity = 2
+	end
+	if ItemRarity == 7 then
+		ItemRarity = 3
+		ItemLevel = 187.05
+	end
+	local typeInfo = ItemTypes[ItemEquipLoc]
+	if typeInfo then
+		local Table = (ItemLevel > 120) and Formula["A"] or Formula["B"]
+		if (ItemRarity >= 2) and (ItemRarity <= 4) and Table[ItemRarity] then
+			local fa, fb = Table[ItemRarity].A, Table[ItemRarity].B
+			GearScore = floor(((ItemLevel - fa) / fb) * typeInfo.SlotMOD * SCALE * QualityScale)
+			local Red, Green, Blue = 1, 1, 1
+			if not skipColor then
+				Red, Green, Blue = GS2.GetQuality((floor(((ItemLevel - fa) / fb) * 1 * SCALE)) * 11.25)
+			end
+			if ItemLevel == 187.05 then
+				ItemLevel = 0
+			end
+			if GearScore < 0 then
+				GearScore = 0
+				if not skipColor then
+					Red, Green, Blue = GS2.GetQuality(1)
+				end
+			end
+			PVPScore = 0
+			local percent = (GS2.GetEnchantInfo(ItemLink, ItemEquipLoc) or 1)
+			GearScore = floor(GearScore * percent)
+			return GearScore, ItemLevel, typeInfo.ItemSlot, Red, Green, Blue, PVPScore, ItemEquipLoc, percent
+		end
+	end
+	return -1, ItemLevel, 50, 1, 1, 1, PVPScore, ItemEquipLoc, 1
+end
+
+function GS2.GetScore(Name, Target)
+	if not UnitIsPlayer(Target) then
+		return nil, nil
+	end
+	local _, PlayerEnglishClass = UnitClass(Target)
+	local GearScore = 0
+	local ItemCount = 0
+	local LevelTotal = 0
+	local TitanGrip = 1
+	local playerName = UnitName("player")
+
+	local mhLink = GS2.GetSlotScoreLink(Target, 16)
+	local ohLink = GS2.GetSlotScoreLink(Target, 17)
+
+	if mhLink and ohLink then
+		local _, _, _, _, _, _, _, _, ItemEquipLoc = GetItemInfo(mhLink)
+		if ItemEquipLoc == "INVTYPE_2HWEAPON" then
+			TitanGrip = 0.5
+		end
+	end
+
+	if ohLink then
+		local _, _, _, _, _, _, _, _, ItemEquipLoc = GetItemInfo(ohLink)
+		if ItemEquipLoc == "INVTYPE_2HWEAPON" then
+			TitanGrip = 0.5
+		end
+		local TempScore, ItemLevel = GS2.GetItemScore(ohLink, true)
+		if TempScore and TempScore >= 0 then
+			if PlayerEnglishClass == "HUNTER" then
+				TempScore = TempScore * 0.3164
+			end
+			GearScore = GearScore + TempScore * TitanGrip
+			ItemCount = ItemCount + 1
+			LevelTotal = LevelTotal + (ItemLevel or 0)
+		end
+	end
+
+	for i = 1, 18 do
+		if (i ~= 4) and (i ~= 17) then
+			local ItemLink = (i == 16) and mhLink or GS2.GetSlotScoreLink(Target, i)
+			if ItemLink then
+				local TempScore, ItemLevel = GS2.GetItemScore(ItemLink, true)
+				if TempScore and TempScore >= 0 then
+					if (i == 16) and (PlayerEnglishClass == "HUNTER") then
+						TempScore = TempScore * 0.3164
+					end
+					if (i == 18) and (PlayerEnglishClass == "HUNTER") then
+						TempScore = TempScore * 5.3224
+					end
+					if i == 16 then
+						TempScore = TempScore * TitanGrip
+					end
+					GearScore = GearScore + TempScore
+					ItemCount = ItemCount + 1
+					LevelTotal = LevelTotal + (ItemLevel or 0)
+				end
+			end
+		end
+	end
+
+	if (GearScore <= 0) and (Name ~= playerName) then
+		return 0, 0
+	elseif (Name == playerName) and (GearScore <= 0) then
+		GearScore = 0
+	end
+	if ItemCount == 0 then
+		return floor(GearScore), 0
+	end
+	return floor(GearScore), floor(LevelTotal / ItemCount)
+end

@@ -1,0 +1,1397 @@
+-------------------------------------------------------------------------------
+-- GearScore2 — InspectCache.lua
+-- GUID cache + TTL, FIFO NotifyInspect queue, warm-up, INSPECT_READY / poll.
+-------------------------------------------------------------------------------
+
+local GS2 = GearScore2 or {}
+GearScore2 = GS2
+
+-- Locked knobs
+GS2.CACHE_TTL = 5 * 60
+GS2.NEARBY_MAX = 5
+GS2.NEARBY_RESCAN = 2
+GS2.QUEUE_CAP = 10
+GS2.RETRY_BACKOFF_MIN = 5
+GS2.RETRY_BACKOFF_MAX = 10
+GS2.INSPECT_POLL_TRIES = 8
+GS2.INSPECT_TIMEOUT = 4
+-- Bump when slot/tooltip item resolution changes (invalidates prior GUID scores).
+GS2.SCORING_REVISION = 15
+-- Manual /gs2 dump only (default off).
+GS2.DEBUG_TRANSMOG_DUMP = false
+
+-- Loading placeholder on tooltips / overlays
+GS2.LOADING_TEXT = "..."
+GS2.OOR_TEXT = "...out of range"
+
+local cache = {}      -- [guid] = { gs, ilvl, time, status, name }
+local queue = {}      -- priority-ordered FIFO of { guid, unit, priority, failCount }
+local inFlight = nil  -- { guid, unit, started, pollTries, epoch, priority, preemptInspect, restoreUnit, restoreGuid }
+local observe = nil   -- { guid, unit, started, pollTries, epoch } — Blizzard Inspect UI, no NotifyInspect
+local flightEpoch = 0 -- bumped when abandoning so late READY/poll is ignored
+local listeners = {}
+local nearbyElapsed = 0
+local processElapsed = 0
+-- True only while we call NotifyInspect for mouseover preempt (skip Inspect UI hooks).
+local suppressInspectNotifyHook = false
+-- After mouseover preempt, re-NotifyInspect this unit so Inspect gear comes back.
+local pendingInspectRestore = nil -- { unit, guid }
+
+-- While Inspect is open, mouseover of another player is priority 1 (preempt + restore).
+local PRIORITY_MOUSEOVER = 100
+local PRIORITY_INSPECT = 80
+local PRIORITY_GROUP = 40
+local PRIORITY_NEARBY = 20
+
+-- Hot-path locals
+local GetTime = GetTime
+local UnitExists = UnitExists
+local UnitGUID = UnitGUID
+local UnitIsPlayer = UnitIsPlayer
+local UnitIsUnit = UnitIsUnit
+local UnitName = UnitName
+local UnitIsFriend = UnitIsFriend
+local GetInventoryItemLink = GetInventoryItemLink
+local CanInspect = CanInspect
+local CheckInteractDistance = CheckInteractDistance
+local NotifyInspect = NotifyInspect
+local GetNumRaidMembers = GetNumRaidMembers
+local GetNumPartyMembers = GetNumPartyMembers
+local InCombatLockdown = InCombatLockdown
+local tinsert = tinsert
+local tremove = tremove
+
+local RESOLVE_TOKENS = { "mouseover", "target", "focus", "inspect" }
+
+function GS2.GetLoadingDisplay()
+	return GS2.LOADING_TEXT
+end
+
+-- CharacterUI NotifyInspect hook: ignore our mouseover-preempt notifies.
+function GS2.IsOwnNotifyInspect()
+	return suppressInspectNotifyHook and true or false
+end
+
+local function isInspectUIOpen()
+	return InspectFrame and InspectFrame:IsShown()
+end
+
+local function callNotifyInspect(unit)
+	suppressInspectNotifyHook = true
+	NotifyInspect(unit)
+	suppressInspectNotifyHook = false
+end
+
+local function queueInspectRestore(unit, guid)
+	if not unit or not guid then
+		return
+	end
+	pendingInspectRestore = { unit = unit, guid = guid }
+end
+
+-- Forward locals used by mouseover-preempt restore / inspect swap (assigned below).
+local scoreUnitToCache
+local beginObserve
+local restoreInspectBuffer
+local finishFlightCleanup
+local yieldBufferToInspectUnit
+
+local function unitHasGear(unit)
+	if not unit or not UnitExists(unit) then
+		return false
+	end
+	for i = 1, 18 do
+		if i ~= 4 and GetInventoryItemLink(unit, i) then
+			return true
+		end
+	end
+	return false
+end
+
+function GS2.RegisterCacheListener(fn)
+	tinsert(listeners, fn)
+end
+
+local function notifyListeners(guid, entry)
+	for i = 1, #listeners do
+		pcall(listeners[i], guid, entry)
+	end
+end
+
+local function now()
+	return GetTime()
+end
+
+local function isCacheFresh(entry)
+	if not entry or entry.status ~= "ready" then
+		return false
+	end
+	return (now() - (entry.time or 0)) < GS2.CACHE_TTL
+end
+
+function GS2.GetCached(guid)
+	if not guid then
+		return nil
+	end
+	local entry = cache[guid]
+	if entry and entry.status == "ready" and isCacheFresh(entry) then
+		-- Drop pre-transmog / inverted-resolution / unknown-origin scores.
+		if not entry.scoredRealItems or entry.scoringRevision ~= GS2.SCORING_REVISION then
+			cache[guid] = nil
+			return nil
+		end
+		return entry
+	end
+	return nil
+end
+
+function GS2.InvalidateGuid(guid)
+	if guid then
+		cache[guid] = nil
+		if GS2.ClearSlotTipLinks then
+			GS2.ClearSlotTipLinks(guid)
+		end
+	end
+end
+
+function GS2.InvalidatePlayer()
+	local guid = UnitGUID("player")
+	if guid then
+		cache[guid] = nil
+		if GS2.ClearSlotTipLinks then
+			GS2.ClearSlotTipLinks(guid)
+		end
+	end
+end
+
+function GS2.FlushAllCache()
+	for guid in pairs(cache) do
+		cache[guid] = nil
+		if GS2.ClearSlotTipLinks then
+			GS2.ClearSlotTipLinks(guid)
+		end
+	end
+end
+
+-- One hidden pass + optional spaced follow-up (not a per-tick loop).
+local pendingSlotCapture = nil -- { unit, guid, at, tries, maxTries, prevGs, prevIlvl }
+local RETRY_SPACING = 0.75
+local RETRY_MAX = 3
+local INSPECT_FOLLOWUP = 0.2
+-- Inspect open: wait for Blizzard links without touching the buffer; poll tight, bail brief.
+local INSPECT_LINK_POLL = 0.02
+local INSPECT_LINK_WAIT_MAX = 1.25
+local lastInspectScoreGuid = nil
+local lastInspectScoreAt = 0
+local observePollElapsed = 0
+
+local function refreshOverlaysForGuid(guid)
+	if GS2.UpdateInspectOverlay then
+		GS2.UpdateInspectOverlay()
+	end
+	if guid and UnitGUID("player") == guid and GS2.UpdateCharacterOverlay then
+		GS2.UpdateCharacterOverlay()
+	end
+end
+
+local function scoreUnitFromSlotTips(unit, guid, forceCapture)
+	if forceCapture and GS2.CaptureSlotTipLinks then
+		GS2.CaptureSlotTipLinks(unit, true)
+	elseif (not (GS2.HasSlotTipLinkCache and GS2.HasSlotTipLinkCache(unit))) and GS2.CaptureSlotTipLinks then
+		GS2.CaptureSlotTipLinks(unit, true)
+	end
+	return scoreUnitToCache(unit, guid)
+end
+
+local function scheduleFollowUp(unit, guid, entry, delay, tries, maxTries)
+	pendingSlotCapture = {
+		unit = unit,
+		guid = guid,
+		at = now() + (delay or RETRY_SPACING),
+		tries = tries or 0,
+		maxTries = maxTries or RETRY_MAX,
+		prevGs = entry and entry.gs,
+		prevIlvl = entry and entry.ilvl,
+	}
+end
+
+-- ONE hidden slot pass, publish immediately, then one spaced confirmation (not per-tick).
+function GS2.ScheduleSlotTipCapture(unit, delay, fresh)
+	if GS2.IsRuntimeReady and not GS2.IsRuntimeReady() then
+		return
+	end
+	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
+		return
+	end
+	local guid = UnitGUID(unit)
+	if not guid then
+		return
+	end
+
+	if fresh and GS2.CaptureSlotTipLinksFresh then
+		GS2.CaptureSlotTipLinksFresh(unit)
+	elseif GS2.CaptureSlotTipLinks then
+		GS2.CaptureSlotTipLinks(unit, true)
+	end
+
+	local entry = scoreUnitToCache(unit, guid)
+	refreshOverlaysForGuid(guid)
+
+	local spacing = delay or RETRY_SPACING
+	if spacing < 0.5 then
+		spacing = RETRY_SPACING
+	end
+	scheduleFollowUp(unit, guid, entry, spacing, 0, RETRY_MAX)
+	return entry
+end
+
+-- Background refresh: keep showing current ready cache; replace only if new sum differs.
+local function queueCacheRefresh(unit, guid, delay)
+	if not guid or not unit then
+		return
+	end
+	if pendingSlotCapture and pendingSlotCapture.guid == guid then
+		return
+	end
+	local entry = cache[guid]
+	scheduleFollowUp(unit, guid, entry, delay or INSPECT_FOLLOWUP, 0, 1)
+end
+
+-- Score from readable GetInventoryItemLink only (no SetInventoryItem / NotifyInspect).
+-- No delayed tip-capture follow-up: that SetInventoryItem pass was wiping Inspect slot tips for 2–5s.
+local function scoreInspectFromInvLinks(unit, guid, prev)
+	local prevGs = prev and prev.status == "ready" and prev.gs or nil
+	local prevIlvl = prev and prev.status == "ready" and prev.ilvl or nil
+	local name = UnitName(unit) or (prev and prev.name)
+	local newGs, newIlvl = GS2.GetScore(name, unit)
+	local entry
+	if prevGs ~= nil and newGs ~= nil
+		and (newGs or 0) == (prevGs or 0) and (newIlvl or 0) == (prevIlvl or 0) then
+		entry = prev
+	else
+		entry = scoreUnitToCache(unit, guid)
+	end
+	refreshOverlaysForGuid(guid)
+	return entry
+end
+
+-- Inspect open / unit swap: never touch the inspect buffer (no SetInventoryItem / NotifyInspect).
+-- Wait for readable inv links, then score. Slot tip-cache comes from GameTooltip hover only.
+function GS2.ScoreInspectUnit(unit)
+	if GS2.IsRuntimeReady and not GS2.IsRuntimeReady() then
+		return nil
+	end
+	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
+		return nil
+	end
+	local guid = UnitGUID(unit)
+	if not guid then
+		return nil
+	end
+
+	yieldBufferToInspectUnit(unit)
+
+	local prev = cache[guid]
+	-- Buffer not ready: leave Blizzard alone; tight-poll until first real links.
+	if not unitHasGear(unit) then
+		beginObserve(unit, guid)
+		refreshOverlaysForGuid(guid)
+		return prev or cache[guid]
+	end
+
+	-- Debounce only after links are readable (do not block the tight link-wait poll).
+	local t = now()
+	if lastInspectScoreGuid == guid and (t - lastInspectScoreAt) < 0.05 then
+		return cache[guid]
+	end
+	lastInspectScoreGuid = guid
+	lastInspectScoreAt = t
+
+	observe = nil
+	return scoreInspectFromInvLinks(unit, guid, prev)
+end
+
+local function pollPendingSlotCapture()
+	if not pendingSlotCapture then
+		return
+	end
+	if now() < pendingSlotCapture.at then
+		return
+	end
+	local unit = pendingSlotCapture.unit
+	local guid = pendingSlotCapture.guid
+	local tries = pendingSlotCapture.tries or 0
+	local maxTries = pendingSlotCapture.maxTries or RETRY_MAX
+	local prevGs = pendingSlotCapture.prevGs
+	local prevIlvl = pendingSlotCapture.prevIlvl
+	pendingSlotCapture = nil
+
+	if not unit or not UnitExists(unit) or UnitGUID(unit) ~= guid then
+		return
+	end
+
+	-- While Inspect is open, never SetInventoryItem (CaptureSlotTipLinks is also gated).
+	-- Inv-link rescore only so Blizzard slot tips stay usable.
+	if not isInspectUIOpen() and GS2.CaptureSlotTipLinks then
+		GS2.CaptureSlotTipLinks(unit, true)
+	end
+	local entry = scoreUnitToCache(unit, guid)
+	local gs = entry and entry.gs
+	local ilvl = entry and entry.ilvl
+	local changed = entry and entry.status == "ready"
+		and ((gs or 0) ~= (prevGs or 0) or (ilvl or 0) ~= (prevIlvl or 0))
+
+	if changed then
+		refreshOverlaysForGuid(guid)
+		notifyListeners(guid, entry)
+	else
+		refreshOverlaysForGuid(guid)
+	end
+
+	-- Inspect path uses maxTries=1 (one follow-up only). General path may confirm once more if still moving.
+	if (not changed) or (tries + 1 >= maxTries) then
+		return
+	end
+	scheduleFollowUp(unit, guid, entry, RETRY_SPACING, tries + 1, maxTries)
+end
+
+local function rescoreIfAggregateMismatch(unit, guid, entry)
+	if not entry or entry.status ~= "ready" or not unit or not UnitExists(unit) then
+		return entry
+	end
+	if not (GS2.HasSlotTipLinkCache and GS2.HasSlotTipLinkCache(unit)) then
+		return entry
+	end
+	local freshGs, freshIlvl = GS2.GetScore(UnitName(unit) or entry.name, unit)
+	if freshGs == nil then
+		return entry
+	end
+	if (freshGs or 0) == (entry.gs or 0) and (freshIlvl or 0) == (entry.ilvl or 0) then
+		return entry
+	end
+	cache[guid] = nil
+	return scoreUnitToCache(unit, guid)
+end
+
+function GS2.RescoreIfAggregateMismatch(unit)
+	local guid = unit and UnitGUID(unit)
+	if not guid then
+		return nil
+	end
+	local entry = rescoreIfAggregateMismatch(unit, guid, cache[guid])
+	if entry then
+		refreshOverlaysForGuid(guid)
+	end
+	return entry
+end
+
+local function findQueueIndex(guid)
+	for i = 1, #queue do
+		if queue[i].guid == guid then
+			return i
+		end
+	end
+	return nil
+end
+
+local function isActivelyPending(guid)
+	if inFlight and inFlight.guid == guid then
+		return true
+	end
+	if observe and observe.guid == guid then
+		return true
+	end
+	if findQueueIndex(guid) then
+		return true
+	end
+	return false
+end
+
+local function trimQueue()
+	while #queue > GS2.QUEUE_CAP do
+		-- drop lowest priority from the back half
+		local dropIndex = #queue
+		local lowest = queue[dropIndex].priority or 0
+		for i = 2, #queue do
+			if (queue[i].priority or 0) < lowest and (queue[i].priority or 0) < PRIORITY_MOUSEOVER then
+				lowest = queue[i].priority or 0
+				dropIndex = i
+			end
+		end
+		tremove(queue, dropIndex)
+	end
+end
+
+function GS2.EnqueueInspect(unit, priority)
+	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
+		return false
+	end
+	if UnitIsUnit(unit, "player") then
+		return false
+	end
+	local guid = UnitGUID(unit)
+	if not guid then
+		return false
+	end
+	if GS2.GetCached(guid) then
+		return false
+	end
+	local entry = cache[guid]
+	if entry and entry.status == "loading" and inFlight and inFlight.guid == guid then
+		return false
+	end
+	if entry and entry.nextRetry and entry.nextRetry > now() then
+		return false
+	end
+
+	priority = priority or PRIORITY_NEARBY
+	local idx = findQueueIndex(guid)
+	if idx then
+		if priority > (queue[idx].priority or 0) then
+			queue[idx].priority = priority
+			queue[idx].unit = unit
+			local item = tremove(queue, idx)
+			-- higher priority → closer to front (after any higher items)
+			local insertAt = 1
+			for i = 1, #queue do
+				if (queue[i].priority or 0) >= priority then
+					insertAt = i + 1
+				else
+					break
+				end
+			end
+			tinsert(queue, insertAt, item)
+		else
+			queue[idx].unit = unit
+		end
+		return true
+	end
+
+	local item = {
+		guid = guid,
+		unit = unit,
+		priority = priority,
+		failCount = 0,
+		name = UnitName(unit),
+	}
+	local insertAt = 1
+	for i = 1, #queue do
+		if (queue[i].priority or 0) >= priority then
+			insertAt = i + 1
+		else
+			break
+		end
+	end
+	tinsert(queue, insertAt, item)
+	trimQueue()
+
+	if not cache[guid] or cache[guid].status ~= "ready" then
+		cache[guid] = cache[guid] or {}
+		cache[guid].status = "loading"
+		cache[guid].name = item.name
+	end
+	return true
+end
+
+local function resolveUnitToken(guid, preferred)
+	if preferred and UnitExists(preferred) and UnitGUID(preferred) == guid then
+		return preferred
+	end
+	for i = 1, #RESOLVE_TOKENS do
+		local token = RESOLVE_TOKENS[i]
+		if UnitExists(token) and UnitGUID(token) == guid then
+			return token
+		end
+	end
+	local nRaid = GetNumRaidMembers and GetNumRaidMembers() or 0
+	if nRaid > 0 then
+		for i = 1, nRaid do
+			local u = "raid" .. i
+			if UnitExists(u) and UnitGUID(u) == guid then
+				return u
+			end
+		end
+	else
+		local nParty = GetNumPartyMembers and GetNumPartyMembers() or 0
+		for i = 1, nParty do
+			local u = "party" .. i
+			if UnitExists(u) and UnitGUID(u) == guid then
+				return u
+			end
+		end
+	end
+	return nil
+end
+
+local function canInspectUnit(unit)
+	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
+		return false
+	end
+	if UnitIsUnit(unit, "player") then
+		return true
+	end
+	if not CanInspect(unit) then
+		return false
+	end
+	-- Inspect distance (~28y). CheckInteractDistance index 1 = inspect.
+	if CheckInteractDistance and not CheckInteractDistance(unit, 1) then
+		return false
+	end
+	return true
+end
+
+-- Ready score for tooltip display (TTL GetCached, else still-ready GUID entry).
+local function getDisplayCache(guid)
+	local cached = GS2.GetCached(guid)
+	if cached then
+		return cached
+	end
+	local entry = guid and cache[guid]
+	if entry and entry.status == "ready" and entry.scoredRealItems
+		and entry.scoringRevision == GS2.SCORING_REVISION then
+		return entry
+	end
+	return nil
+end
+
+scoreUnitToCache = function(unit, guid)
+	local name = UnitName(unit) or (cache[guid] and cache[guid].name) or "?"
+	local gs, ilvl = GS2.GetScore(name, unit)
+	if gs == nil then
+		return nil
+	end
+	local entry = cache[guid]
+	if not entry then
+		entry = {}
+		cache[guid] = entry
+	end
+	entry.gs = gs or 0
+	entry.ilvl = ilvl or 0
+	entry.time = now()
+	entry.status = "ready"
+	entry.name = name
+	entry.reason = nil
+	entry.nextRetry = nil
+	entry.scoredRealItems = true
+	entry.scoringRevision = GS2.SCORING_REVISION
+	notifyListeners(guid, entry)
+	return entry
+end
+
+local function failInspect(guid, reason)
+	local entry = cache[guid] or {}
+	entry.status = "failed"
+	entry.reason = reason
+	entry.time = now()
+	local backoff = GS2.RETRY_BACKOFF_MIN + (math.random() * (GS2.RETRY_BACKOFF_MAX - GS2.RETRY_BACKOFF_MIN))
+	entry.nextRetry = now() + backoff
+	cache[guid] = entry
+	notifyListeners(guid, entry)
+end
+
+local function clearInFlight()
+	inFlight = nil
+end
+
+local function insertByPriority(item)
+	local priority = item.priority or PRIORITY_NEARBY
+	local insertAt = 1
+	for i = 1, #queue do
+		if (queue[i].priority or 0) >= priority then
+			insertAt = i + 1
+		else
+			break
+		end
+	end
+	tinsert(queue, insertAt, item)
+end
+
+-- Best-effort cancel: 3.3.5 has no reliable CancelInspect. Clear our slot and
+-- ignore late READY/poll for this epoch; optionally requeue the abandoned unit.
+local function abandonInFlight(requeue)
+	if not inFlight then
+		return nil
+	end
+	local abandoned = inFlight
+	flightEpoch = flightEpoch + 1
+	inFlight = nil
+	if requeue and abandoned.guid then
+		local idx = findQueueIndex(abandoned.guid)
+		if not idx and not GS2.GetCached(abandoned.guid) then
+			-- Keep mouseover priority so the tip can resume after Inspect UI closes.
+			local prio = abandoned.priority or PRIORITY_NEARBY
+			insertByPriority({
+				guid = abandoned.guid,
+				unit = abandoned.unit,
+				priority = prio,
+				failCount = abandoned.failCount or 0,
+				name = abandoned.name,
+			})
+		end
+	end
+	-- If we stole the Inspect buffer, schedule restore so the frame is not left empty.
+	if abandoned.preemptInspect then
+		finishFlightCleanup(true, abandoned.restoreUnit, abandoned.restoreGuid)
+	end
+	return abandoned
+end
+
+finishFlightCleanup = function(preemptInspect, restoreUnit, restoreGuid)
+	if not preemptInspect then
+		return
+	end
+	if not isInspectUIOpen() then
+		return
+	end
+	local unit = InspectFrame.unit or restoreUnit
+	local guid = (unit and UnitGUID(unit)) or restoreGuid
+	if unit and guid then
+		queueInspectRestore(unit, guid)
+	end
+end
+
+local function finishInFlightSuccess(unit, guid, epoch)
+	if not inFlight or inFlight.guid ~= guid or inFlight.epoch ~= epoch then
+		return
+	end
+	local preempt = inFlight.preemptInspect
+	local restoreUnit = inFlight.restoreUnit
+	local restoreGuid = inFlight.restoreGuid
+	local entry
+	if preempt then
+		-- Mouseover during Inspect: score from inv links only (no SetInventoryItem), then restore.
+		entry = scoreUnitToCache(unit, guid)
+	elseif GS2.ScheduleSlotTipCapture then
+		GS2.ScheduleSlotTipCapture(unit, 0.15, true)
+		entry = cache[guid]
+	else
+		entry = scoreUnitFromSlotTips(unit, guid, true)
+	end
+	clearInFlight()
+	if not entry then
+		failInspect(guid, "score")
+	end
+	-- Restore Inspect unit after mouseover preempt (slot tips come back with buffer).
+	finishFlightCleanup(preempt, restoreUnit, restoreGuid)
+end
+
+local function endInFlightFailed(guid, reason, epoch)
+	if not inFlight or inFlight.epoch ~= epoch then
+		return
+	end
+	local preempt = inFlight.preemptInspect
+	local restoreUnit = inFlight.restoreUnit
+	local restoreGuid = inFlight.restoreGuid
+	failInspect(guid, reason)
+	clearInFlight()
+	finishFlightCleanup(preempt, restoreUnit, restoreGuid)
+end
+
+local function pollInFlight()
+	if not inFlight then
+		return
+	end
+	local epoch = inFlight.epoch
+	local guid = inFlight.guid
+	local unit = resolveUnitToken(guid, inFlight.unit)
+	if not unit then
+		if (now() - inFlight.started) >= GS2.INSPECT_TIMEOUT then
+			endInFlightFailed(guid, "lost", epoch)
+		end
+		return
+	end
+	local hasGear = unitHasGear(unit)
+	inFlight.pollTries = (inFlight.pollTries or 0) + 1
+	if hasGear or inFlight.pollTries >= GS2.INSPECT_POLL_TRIES or (now() - inFlight.started) >= GS2.INSPECT_TIMEOUT then
+		if not inFlight or inFlight.epoch ~= epoch then
+			return
+		end
+		if hasGear or UnitIsUnit(unit, "player") then
+			finishInFlightSuccess(unit, guid, epoch)
+		else
+			if (now() - inFlight.started) >= GS2.INSPECT_TIMEOUT then
+				endInFlightFailed(guid, "empty", epoch)
+			end
+		end
+	end
+end
+
+beginObserve = function(unit, guid)
+	cache[guid] = cache[guid] or {}
+	if cache[guid].status ~= "ready" then
+		cache[guid].status = "loading"
+		cache[guid].name = UnitName(unit)
+		notifyListeners(guid, cache[guid])
+	end
+	if not observe then
+		observe = {}
+	end
+	observe.guid = guid
+	observe.unit = unit
+	observe.started = now()
+	observe.pollTries = 0
+	observe.epoch = flightEpoch
+end
+
+-- Re-fill Inspect UI buffer after mouseover NotifyInspect stole it.
+-- NotifyInspect only — never SetInventoryItem — so slot tips recover cleanly.
+restoreInspectBuffer = function()
+	local pending = pendingInspectRestore
+	pendingInspectRestore = nil
+	if not isInspectUIOpen() then
+		return
+	end
+	local unit = InspectFrame.unit or (pending and pending.unit)
+	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
+		return
+	end
+	local guid = UnitGUID(unit) or (pending and pending.guid)
+	if not guid then
+		return
+	end
+	NotifyInspect(unit)
+	-- ScoreInspectUnit waits for readable links / observes; no tip-capture follow-up.
+	GS2.ScoreInspectUnit(unit)
+	if GS2.UpdateInspectOverlay then
+		GS2.UpdateInspectOverlay()
+	end
+end
+
+-- Tight brief wait: score the moment the first real inventory links exist.
+local function pollObserve()
+	if not observe then
+		return
+	end
+	local epoch = observe.epoch
+	local guid = observe.guid
+	local unit = resolveUnitToken(guid, observe.unit)
+	if not unit then
+		if isInspectUIOpen() and InspectFrame.unit then
+			unit = InspectFrame.unit
+			if UnitGUID(unit) ~= guid then
+				observe = nil
+				return
+			end
+		elseif (now() - observe.started) >= INSPECT_LINK_WAIT_MAX then
+			observe = nil
+		end
+		return
+	end
+	observe.pollTries = (observe.pollTries or 0) + 1
+	if unitHasGear(unit) then
+		if observe and observe.epoch == epoch then
+			observe = nil
+			-- Score immediately from inv links (no SetInventoryItem race).
+			GS2.ScoreInspectUnit(unit)
+		end
+		return
+	end
+	if (now() - observe.started) >= INSPECT_LINK_WAIT_MAX then
+		if observe and observe.epoch == epoch then
+			observe = nil
+		end
+	end
+end
+
+-- Abort foreign GS work and free the inspect buffer for Blizzard's Inspect unit.
+yieldBufferToInspectUnit = function(unit)
+	local guid = unit and UnitGUID(unit)
+	if inFlight then
+		if guid and inFlight.guid == guid then
+			-- Same unit: drop our flight ownership; Blizzard Inspect owns NotifyInspect.
+			flightEpoch = flightEpoch + 1
+			inFlight = nil
+		else
+			-- Drop our NotifyInspect without requeue-steal; Blizzard Inspect owns the buffer.
+			abandonInFlight(false)
+		end
+	end
+	-- Never keep a delayed SetInventoryItem pass while Inspect owns the buffer.
+	pendingSlotCapture = nil
+	pendingInspectRestore = nil
+	if observe and (not guid or observe.guid ~= guid) then
+		observe = nil
+	end
+end
+
+local function startInspect(item)
+	local priority = item.priority or PRIORITY_NEARBY
+	local preemptInspect = false
+	-- Mouseover may NotifyInspect while Inspect is open; restore Inspect after.
+	if isInspectUIOpen() then
+		if priority < PRIORITY_MOUSEOVER then
+			return false
+		end
+		preemptInspect = true
+	end
+
+	local unit = resolveUnitToken(item.guid, item.unit)
+	if not unit or not canInspectUnit(unit) then
+		local entry = cache[item.guid] or {}
+		entry.failCount = (item.failCount or 0) + 1
+		local backoff = GS2.RETRY_BACKOFF_MIN + (math.random() * (GS2.RETRY_BACKOFF_MAX - GS2.RETRY_BACKOFF_MIN))
+		entry.nextRetry = now() + backoff
+		entry.status = entry.status == "ready" and "ready" or "failed"
+		entry.reason = "oor"
+		cache[item.guid] = entry
+		if entry.status == "failed" then
+			notifyListeners(item.guid, entry)
+		end
+		if entry.failCount < 5 then
+			item.failCount = entry.failCount
+			item.priority = math.min(priority, PRIORITY_GROUP)
+		end
+		return false
+	end
+
+	if preemptInspect then
+		observe = nil
+		if GS2.ClearSlotTipLinks then
+			GS2.ClearSlotTipLinks(item.guid)
+		end
+	end
+
+	cache[item.guid] = cache[item.guid] or {}
+	cache[item.guid].status = "loading"
+	cache[item.guid].name = UnitName(unit) or item.name
+	notifyListeners(item.guid, cache[item.guid])
+
+	local restoreUnit, restoreGuid = nil, nil
+	if preemptInspect and InspectFrame and InspectFrame.unit then
+		restoreUnit = InspectFrame.unit
+		restoreGuid = UnitGUID(restoreUnit)
+	end
+
+	inFlight = {
+		guid = item.guid,
+		unit = unit,
+		started = now(),
+		pollTries = 0,
+		epoch = flightEpoch,
+		priority = priority,
+		failCount = item.failCount or 0,
+		name = item.name,
+		preemptInspect = preemptInspect,
+		restoreUnit = restoreUnit,
+		restoreGuid = restoreGuid,
+	}
+	callNotifyInspect(unit)
+	return true
+end
+
+function GS2.ProcessQueue()
+	if GS2.IsRuntimeReady and not GS2.IsRuntimeReady() then
+		return
+	end
+
+	local mouseoverWaiting = #queue > 0 and (queue[1].priority or 0) >= PRIORITY_MOUSEOVER
+
+	-- Inspect open: mouseover is priority 1 — preempt, score tip, then restore Inspect buffer.
+	-- Never SetInventoryItem while Inspect is open (CaptureSlotTipLinks gated).
+	if isInspectUIOpen() then
+		if inFlight then
+			if inFlight.preemptInspect then
+				pollInFlight()
+				return
+			end
+			-- Pause non-mouseover flight; resume Inspect after mouseover via restore if needed.
+			abandonInFlight(true)
+		end
+		if pendingInspectRestore and not mouseoverWaiting then
+			restoreInspectBuffer()
+			return
+		end
+		if observe and not mouseoverWaiting then
+			pollObserve()
+		end
+		if not mouseoverWaiting then
+			return
+		end
+		if InCombatLockdown and InCombatLockdown() then
+			return
+		end
+		-- Fall through to start mouseover preempt.
+	else
+		if pendingInspectRestore and not inFlight then
+			restoreInspectBuffer()
+		end
+		if observe then
+			pollObserve()
+		end
+		if inFlight then
+			pollInFlight()
+			return
+		end
+		if #queue == 0 then
+			return
+		end
+		if InCombatLockdown and InCombatLockdown() then
+			return
+		end
+	end
+
+	if #queue == 0 then
+		return
+	end
+	if isInspectUIOpen() and (queue[1].priority or 0) < PRIORITY_MOUSEOVER then
+		return
+	end
+
+	local item = tremove(queue, 1)
+	if not item then
+		return
+	end
+	if GS2.GetCached(item.guid) then
+		return
+	end
+	local entry = cache[item.guid]
+	if entry and entry.nextRetry and entry.nextRetry > now() then
+		tinsert(queue, item)
+		return
+	end
+	if not startInspect(item) then
+		-- try next on following tick
+	end
+end
+
+-- Blizzard already called NotifyInspect (Inspect UI). Score inspect unit unless mouseover preempt owns the buffer.
+function GS2.OnBlizzardNotifyInspect(unit)
+	if suppressInspectNotifyHook then
+		return
+	end
+	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
+		return
+	end
+	local guid = UnitGUID(unit)
+	if not guid then
+		return
+	end
+	-- Mouseover temporarily owns NotifyInspect; restore path will re-score Inspect.
+	if inFlight and inFlight.preemptInspect then
+		return
+	end
+	if unitHasGear(unit) then
+		GS2.ScoreInspectUnit(unit)
+		observe = nil
+		return
+	end
+	yieldBufferToInspectUnit(unit)
+	beginObserve(unit, guid)
+end
+
+-- Score Inspect UI unit from current buffer (no NotifyInspect).
+function GS2.RefreshFromInspectUI(unit)
+	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
+		return nil, "invalid"
+	end
+	local guid = UnitGUID(unit)
+	if not guid then
+		return nil, "invalid"
+	end
+	local cached = GS2.GetCached(guid) or getDisplayCache(guid)
+	if unitHasGear(unit) then
+		if cached and cached.status == "ready" then
+			-- Show cache now; one background pass will replace if sum differs.
+			queueCacheRefresh(unit, guid, INSPECT_FOLLOWUP)
+			return cached, "ready"
+		end
+		if pendingSlotCapture and pendingSlotCapture.guid == guid then
+			local entry = cache[guid]
+			return entry, (entry and entry.status == "ready") and "ready" or "loading"
+		end
+		local entry = GS2.ScoreInspectUnit(unit)
+		return entry, (entry and entry.status == "ready") and "ready" or "loading"
+	end
+	if cached and cached.status == "ready" then
+		return cached, "ready"
+	end
+	beginObserve(unit, guid)
+	return cache[guid], "loading"
+end
+
+-- Mouseover / high-priority: abandon other in-flight work, front of queue, start ASAP.
+-- keepReady: do not flip a ready cache to loading (tip/overlay keep showing cache).
+local function requestWithPreempt(unit, guid, priority, keepReady)
+	if inFlight and inFlight.guid == guid then
+		cache[guid] = cache[guid] or { status = "loading", name = UnitName(unit) }
+		if cache[guid].status ~= "ready" then
+			cache[guid].status = "loading"
+		end
+		return cache[guid], (cache[guid].status == "ready") and "ready" or "loading"
+	end
+
+	if inFlight and inFlight.guid ~= guid and priority >= PRIORITY_INSPECT then
+		abandonInFlight(true)
+	end
+
+	local idx = findQueueIndex(guid)
+	if idx then
+		local item = tremove(queue, idx)
+		item.unit = unit
+		item.priority = priority
+		tinsert(queue, 1, item)
+	else
+		tinsert(queue, 1, {
+			guid = guid,
+			unit = unit,
+			priority = priority,
+			failCount = 0,
+			name = UnitName(unit),
+		})
+		trimQueue()
+	end
+
+	cache[guid] = cache[guid] or {}
+	cache[guid].name = UnitName(unit)
+	if not (keepReady and cache[guid].status == "ready") then
+		cache[guid].status = "loading"
+		notifyListeners(guid, cache[guid])
+	end
+
+	if not inFlight then
+		GS2.ProcessQueue()
+	end
+	return cache[guid], (cache[guid].status == "ready") and "ready" or "loading"
+end
+
+function GS2.RequestUnitScore(unit, priority)
+	if GS2.IsRuntimeReady and not GS2.IsRuntimeReady() then
+		return nil, "starting"
+	end
+	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
+		return nil, "invalid"
+	end
+	local guid = UnitGUID(unit)
+	if not guid then
+		return nil, "invalid"
+	end
+	priority = priority or PRIORITY_MOUSEOVER
+
+	if UnitIsUnit(unit, "player") then
+		local cachedPlayer = GS2.GetCached(guid) or getDisplayCache(guid)
+		if cachedPlayer and cachedPlayer.status == "ready" then
+			queueCacheRefresh("player", guid, INSPECT_FOLLOWUP)
+			return cachedPlayer, "ready"
+		end
+		local entry = GS2.ScheduleSlotTipCapture and GS2.ScheduleSlotTipCapture("player", RETRY_SPACING, false)
+		if entry and entry.status == "ready" then
+			return entry, "ready"
+		end
+		entry = cache[guid]
+		return entry, entry and entry.status == "ready" and "ready" or "loading"
+	end
+
+	local inRange = canInspectUnit(unit)
+	local displayCache = getDisplayCache(guid)
+
+	-- Out of range: show prior mouseover cache; never wipe it for missing tip links.
+	if not inRange then
+		if displayCache then
+			return displayCache, "ready"
+		end
+		local entry = cache[guid] or {}
+		entry.status = "oor"
+		entry.reason = "oor"
+		entry.name = UnitName(unit) or entry.name
+		entry.time = now()
+		entry.nextRetry = nil
+		cache[guid] = entry
+		notifyListeners(guid, entry)
+		return entry, "oor"
+	end
+
+	-- Inspect UI open: Inspect unit observes only; other-unit mouseover is priority 1 preempt.
+	if isInspectUIOpen() then
+		local inspUnit = InspectFrame.unit
+		if inspUnit and UnitGUID(inspUnit) == guid then
+			return GS2.RefreshFromInspectUI(inspUnit)
+		end
+		local ready = getDisplayCache(guid)
+		if ready and ready.status == "ready" then
+			-- Cache hit: show tip now — do not NotifyInspect (keeps Inspect slot tips intact).
+			return ready, "ready"
+		end
+		if priority >= PRIORITY_MOUSEOVER then
+			local busy = cache[guid]
+			if busy then
+				busy.nextRetry = nil
+				if busy.reason == "inspect_ui_busy" then
+					busy.reason = nil
+				end
+			end
+			-- Pause Inspect work, NotifyInspect mouseover, score tip, then restore buffer.
+			return requestWithPreempt(unit, guid, priority, false)
+		end
+		local waiting = cache[guid] or {}
+		waiting.status = "loading"
+		waiting.reason = "inspect_ui_busy"
+		waiting.name = UnitName(unit) or waiting.name
+		waiting.time = now()
+		waiting.nextRetry = nil
+		cache[guid] = waiting
+		GS2.EnqueueInspect(unit, priority)
+		notifyListeners(guid, waiting)
+		return waiting, "loading"
+	end
+
+	-- Cache first: show immediately, then refresh in background and replace if sum differs.
+	local cached = GS2.GetCached(guid) or displayCache
+	if cached and cached.status == "ready" then
+		if unitHasGear(unit) then
+			queueCacheRefresh(unit, guid, INSPECT_FOLLOWUP)
+		else
+			requestWithPreempt(unit, guid, priority, true)
+		end
+		return cached, "ready"
+	end
+
+	local entry = cache[guid]
+	if entry and (entry.status == "failed" or entry.status == "oor") then
+		if entry.reason == "inspect_ui_busy" or entry.reason == "oor" or priority >= PRIORITY_MOUSEOVER then
+			entry.status = nil
+			entry.nextRetry = nil
+			entry.reason = nil
+		elseif entry.nextRetry and entry.nextRetry > now() then
+			return entry, "failed"
+		else
+			entry.status = nil
+			entry.nextRetry = nil
+		end
+	end
+
+	if entry and entry.status == "loading" and not isActivelyPending(guid) then
+		entry.status = nil
+	end
+
+	if priority >= PRIORITY_INSPECT then
+		return requestWithPreempt(unit, guid, priority, false)
+	end
+
+	GS2.EnqueueInspect(unit, priority)
+	cache[guid] = cache[guid] or { status = "loading", name = UnitName(unit) }
+	if cache[guid].status ~= "ready" then
+		cache[guid].status = "loading"
+	end
+	return cache[guid], "loading"
+end
+
+-- While unit tip shows loading / N/A / OOR, keep retrying at top priority.
+-- While Inspect is open, mouseover is still priority 1 (preempt + restore).
+function GS2.WatchMouseoverLoading()
+	local guid = GS2.GetTooltipUnitGuid and GS2.GetTooltipUnitGuid() or nil
+	if not guid then
+		return
+	end
+	if not UnitExists("mouseover") or UnitGUID("mouseover") ~= guid then
+		return
+	end
+
+	local displayCache = getDisplayCache(guid)
+	if displayCache and displayCache.status == "ready" then
+		notifyListeners(guid, displayCache)
+		return
+	end
+	if displayCache and not canInspectUnit("mouseover") then
+		notifyListeners(guid, displayCache)
+		return
+	end
+
+	local entry = cache[guid]
+	if entry and entry.status == "loading" and isActivelyPending(guid) then
+		return
+	end
+	if pendingSlotCapture and pendingSlotCapture.guid == guid then
+		return
+	end
+	-- Already preempting this mouseover while Inspect is open.
+	if inFlight and inFlight.preemptInspect and inFlight.guid == guid then
+		return
+	end
+
+	-- Clear backoff and retry at top priority while tip shows ... / N/A / OOR.
+	if entry then
+		entry.nextRetry = nil
+		if entry.status == "failed" or entry.status == "oor" or entry.reason == "inspect_ui_busy" then
+			entry.status = nil
+			entry.reason = nil
+		elseif entry.status == "loading" and not isActivelyPending(guid) then
+			entry.status = nil
+		end
+	end
+	GS2.RequestUnitScore("mouseover", PRIORITY_MOUSEOVER)
+end
+
+function GS2.OnInspectReady(guid)
+	if not guid then
+		return
+	end
+	-- Our NotifyInspect flight.
+	if inFlight and inFlight.guid == guid then
+		local epoch = inFlight.epoch
+		local unit = resolveUnitToken(guid, inFlight.unit)
+		if unit then
+			finishInFlightSuccess(unit, guid, epoch)
+		else
+			endInFlightFailed(guid, "ready_no_unit", epoch)
+		end
+		return
+	end
+	-- Restore path after mouseover preempt.
+	if pendingInspectRestore and pendingInspectRestore.guid == guid then
+		pendingInspectRestore = nil
+		if isInspectUIOpen() and InspectFrame.unit and UnitGUID(InspectFrame.unit) == guid then
+			GS2.ScoreInspectUnit(InspectFrame.unit)
+			if GS2.UpdateInspectOverlay then
+				GS2.UpdateInspectOverlay()
+			end
+		end
+		return
+	end
+	-- Blizzard Inspect UI: links just became ready — score without SetInventoryItem race.
+	if observe and observe.guid == guid then
+		local unit = resolveUnitToken(guid, observe.unit)
+		if (not unit) and isInspectUIOpen() and InspectFrame.unit and UnitGUID(InspectFrame.unit) == guid then
+			unit = InspectFrame.unit
+		end
+		observe = nil
+		if unit then
+			GS2.ScoreInspectUnit(unit)
+		end
+		return
+	end
+	if isInspectUIOpen() and InspectFrame.unit and UnitGUID(InspectFrame.unit) == guid then
+		GS2.ScoreInspectUnit(InspectFrame.unit)
+	end
+end
+
+local function enqueueGroup()
+	local nRaid = GetNumRaidMembers and GetNumRaidMembers() or 0
+	if nRaid > 0 then
+		for i = 1, nRaid do
+			local u = "raid" .. i
+			if UnitExists(u) and not UnitIsUnit(u, "player") and UnitIsPlayer(u) then
+				local g = UnitGUID(u)
+				if g and not GS2.GetCached(g) then
+					GS2.EnqueueInspect(u, PRIORITY_GROUP)
+				end
+			end
+		end
+		return
+	end
+	local nParty = GetNumPartyMembers and GetNumPartyMembers() or 0
+	for i = 1, nParty do
+		local u = "party" .. i
+		if UnitExists(u) and UnitIsPlayer(u) then
+			local g = UnitGUID(u)
+			if g and not GS2.GetCached(g) then
+				GS2.EnqueueInspect(u, PRIORITY_GROUP)
+			end
+		end
+	end
+end
+
+-- Hoisted: avoid allocating a new closure every 2s warm-up tick.
+local nearbyAdded = 0
+local function considerNearby(unit, prio)
+	if nearbyAdded >= GS2.NEARBY_MAX then
+		return
+	end
+	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
+		return
+	end
+	if UnitIsUnit(unit, "player") then
+		return
+	end
+	if not UnitIsFriend("player", unit) then
+		return
+	end
+	local g = UnitGUID(unit)
+	if not g or GS2.GetCached(g) then
+		return
+	end
+	if findQueueIndex(g) then
+		return
+	end
+	if not canInspectUnit(unit) then
+		return
+	end
+	if GS2.EnqueueInspect(unit, prio or PRIORITY_NEARBY) then
+		nearbyAdded = nearbyAdded + 1
+	end
+end
+
+local function enqueueNearby()
+	if #queue >= GS2.QUEUE_CAP and inFlight then
+		return
+	end
+	nearbyAdded = 0
+	considerNearby("target", PRIORITY_NEARBY)
+	considerNearby("focus", PRIORITY_NEARBY)
+	considerNearby("mouseover", PRIORITY_MOUSEOVER)
+
+	-- nameplate tokens (some 3.3.5 backports); bail if none present.
+	if UnitExists("nameplate1") then
+		for i = 1, 40 do
+			if nearbyAdded >= GS2.NEARBY_MAX then
+				break
+			end
+			considerNearby("nameplate" .. i, PRIORITY_NEARBY)
+		end
+	end
+	-- Group members already covered by enqueueGroup in the same tick.
+end
+
+function GS2.OnCacheUpdate(elapsed)
+	if GS2.IsRuntimeReady and not GS2.IsRuntimeReady() then
+		return
+	end
+
+	-- Inspect link-wait / mouseover preempt: poll tightly for first real links.
+	if observe or (inFlight and inFlight.preemptInspect) then
+		observePollElapsed = observePollElapsed + elapsed
+		if observePollElapsed >= INSPECT_LINK_POLL then
+			observePollElapsed = 0
+			if inFlight and inFlight.preemptInspect then
+				pollInFlight()
+			elseif observe then
+				pollObserve()
+			end
+		end
+	else
+		observePollElapsed = 0
+	end
+
+	processElapsed = processElapsed + elapsed
+	if processElapsed >= 0.1 then
+		processElapsed = 0
+		pollPendingSlotCapture()
+		if observe or inFlight or #queue > 0 or pendingInspectRestore then
+			GS2.ProcessQueue()
+		end
+		GS2.WatchMouseoverLoading()
+	end
+
+	-- Inspect GUID watch folded here (was a second per-frame call).
+	if GS2.WatchInspectUnit then
+		GS2.WatchInspectUnit(elapsed)
+	end
+
+	nearbyElapsed = nearbyElapsed + elapsed
+	if nearbyElapsed >= GS2.NEARBY_RESCAN then
+		nearbyElapsed = 0
+		-- Pause warm-up while Inspect UI owns NotifyInspect.
+		if isInspectUIOpen() then
+			return
+		end
+		if not (InCombatLockdown and InCombatLockdown()) then
+			enqueueGroup()
+			enqueueNearby()
+		end
+	end
+end
+
+-- Expose priorities for other modules
+GS2.PRIORITY_MOUSEOVER = PRIORITY_MOUSEOVER
+GS2.PRIORITY_INSPECT = PRIORITY_INSPECT
+GS2.PRIORITY_GROUP = PRIORITY_GROUP
+GS2.PRIORITY_NEARBY = PRIORITY_NEARBY

@@ -1,0 +1,11 @@
+## Interface: 30300
+## Title: GearScore 2.0
+## Notes: Improved & optimized version of GearScoreLite.
+## Author: Sorcher @ Icecrown
+## Version: 0.1.0
+
+Score.lua
+InspectCache.lua
+Tooltips.lua
+CharacterUI.lua
+GearScore2.lua
