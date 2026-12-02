@@ -17,7 +17,7 @@ GSX.RETRY_BACKOFF_MAX = 10
 GSX.INSPECT_POLL_TRIES = 8
 GSX.INSPECT_TIMEOUT = 4
 -- Bump when slot/tooltip item resolution changes (invalidates prior GUID scores).
-GSX.SCORING_REVISION = 18
+GSX.SCORING_REVISION = 19
 
 -- Loading placeholder on tooltips / overlays
 GSX.LOADING_TEXT = "..."
@@ -107,6 +107,18 @@ local function unitHasGear(unit)
 	return false
 end
 
+-- True when every equipped Inspect slot has a non-mog score link (ID/tip-safe).
+local function inspectCoverageSettled(unit)
+	if not GSX.CountInspectSlotCoverage then
+		return unitHasGear(unit), 0, 0
+	end
+	local scoreable, equipped = GSX.CountInspectSlotCoverage(unit)
+	if equipped <= 0 then
+		return false, scoreable, equipped
+	end
+	return scoreable >= equipped, scoreable, equipped
+end
+
 function GSX.RegisterCacheListener(fn)
 	tinsert(listeners, fn)
 end
@@ -179,12 +191,16 @@ local CONFIRM_FOLLOWUP = 0.1
 local RETRY_SPACING = 0.1
 local RETRY_MAX = 3
 local INSPECT_FOLLOWUP = 0.1
--- Inspect open: wait for Blizzard links without touching the buffer; poll tight, bail brief.
+-- Inspect open: wait for full non-mog link coverage without SetInventoryItem; poll tight.
 local INSPECT_LINK_POLL = 0.02
 local INSPECT_LINK_WAIT_MAX = 1.25
+local INSPECT_STABLE_POLLS = 2
+-- After settle, one deferred tip-cache confirm (SetInventoryItem once tips are already live).
+local INSPECT_TIP_CONFIRM_DELAY = 0.25
 local lastInspectScoreGuid = nil
 local lastInspectScoreAt = 0
 local observePollElapsed = 0
+local pendingInspectTipConfirm = nil -- { unit, guid, at }
 
 local function refreshOverlaysForGuid(guid)
 	if GSX.UpdateInspectOverlay then
@@ -258,9 +274,45 @@ local function queueCacheRefresh(unit, guid, delay)
 	scheduleFollowUp(unit, guid, entry, delay or INSPECT_FOLLOWUP, 0, 1)
 end
 
--- Score from readable GetInventoryItemLink only (no SetInventoryItem / NotifyInspect).
--- No delayed tip-capture follow-up: that SetInventoryItem pass was wiping Inspect slot tips for 2–5s.
-local function scoreInspectFromInvLinks(unit, guid, prev)
+local function scheduleInspectTipConfirm(unit, guid)
+	if not unit or not guid or not isInspectUIOpen() then
+		return
+	end
+	pendingInspectTipConfirm = {
+		unit = unit,
+		guid = guid,
+		at = now() + INSPECT_TIP_CONFIRM_DELAY,
+	}
+end
+
+local function pollInspectTipConfirm()
+	if not pendingInspectTipConfirm then
+		return
+	end
+	if now() < pendingInspectTipConfirm.at then
+		return
+	end
+	local unit = pendingInspectTipConfirm.unit
+	local guid = pendingInspectTipConfirm.guid
+	pendingInspectTipConfirm = nil
+	if not isInspectUIOpen() then
+		return
+	end
+	if not unit or not UnitExists(unit) or UnitGUID(unit) ~= guid then
+		return
+	end
+	-- Brief deferred capture after links settled — tips already usable; fills tip-cache
+	-- with real SetInventoryItem→GetItem links so GS matches hover without manual sweeps.
+	if GSX.CaptureSlotTipLinks then
+		GSX.CaptureSlotTipLinks(unit, true, true)
+	end
+	local entry = scoreUnitToCache(unit, guid)
+	refreshOverlaysForGuid(guid)
+	notifyListeners(guid, entry)
+end
+
+-- Score via GetSlotScoreLink (tip-cache / non-mog ID+link). No immediate SetInventoryItem.
+local function scoreInspectFromSafeLinks(unit, guid, prev)
 	local prevGs = prev and prev.status == "ready" and prev.gs or nil
 	local prevIlvl = prev and prev.status == "ready" and prev.ilvl or nil
 	local name = UnitName(unit) or (prev and prev.name)
@@ -273,11 +325,12 @@ local function scoreInspectFromInvLinks(unit, guid, prev)
 		entry = scoreUnitToCache(unit, guid)
 	end
 	refreshOverlaysForGuid(guid)
+	scheduleInspectTipConfirm(unit, guid)
 	return entry
 end
 
--- Inspect open / unit swap: never touch the inspect buffer (no SetInventoryItem / NotifyInspect).
--- Wait for readable inv links, then score. Slot tip-cache comes from GameTooltip hover only.
+-- Inspect open / unit swap: never SetInventoryItem (keeps Blizzard slot tips usable).
+-- Wait until equipped slots all resolve to non-mog score links, then publish.
 function GSX.ScoreInspectUnit(unit)
 	if GSX.IsRuntimeReady and not GSX.IsRuntimeReady() then
 		return nil
@@ -293,14 +346,15 @@ function GSX.ScoreInspectUnit(unit)
 	yieldBufferToInspectUnit(unit)
 
 	local prev = cache[guid]
-	-- Buffer not ready: leave Blizzard alone; tight-poll until first real links.
-	if not unitHasGear(unit) then
+	local settled = inspectCoverageSettled(unit)
+	-- Coverage incomplete: leave Blizzard alone; tight-poll until full non-mog set (or timeout).
+	if not settled then
 		beginObserve(unit, guid)
 		refreshOverlaysForGuid(guid)
 		return prev or cache[guid]
 	end
 
-	-- Debounce only after links are readable (do not block the tight link-wait poll).
+	-- Debounce only after coverage is settled (do not block the tight link-wait poll).
 	local t = now()
 	if lastInspectScoreGuid == guid and (t - lastInspectScoreAt) < 0.05 then
 		return cache[guid]
@@ -309,7 +363,7 @@ function GSX.ScoreInspectUnit(unit)
 	lastInspectScoreAt = t
 
 	observe = nil
-	return scoreInspectFromInvLinks(unit, guid, prev)
+	return scoreInspectFromSafeLinks(unit, guid, prev)
 end
 
 local function pollPendingSlotCapture()
@@ -732,6 +786,7 @@ beginObserve = function(unit, guid)
 	observe.unit = unit
 	observe.started = now()
 	observe.pollTries = 0
+	observe.stablePolls = 0
 	observe.epoch = flightEpoch
 end
 
@@ -759,7 +814,7 @@ restoreInspectBuffer = function()
 	end
 end
 
--- Tight brief wait: score the moment the first real inventory links exist.
+-- Tight brief wait: score when equipped slots all have non-mog score links (stable).
 local function pollObserve()
 	if not observe then
 		return
@@ -780,17 +835,27 @@ local function pollObserve()
 		return
 	end
 	observe.pollTries = (observe.pollTries or 0) + 1
-	if unitHasGear(unit) then
-		if observe and observe.epoch == epoch then
-			observe = nil
-			-- Score immediately from inv links (no SetInventoryItem race).
-			GSX.ScoreInspectUnit(unit)
+	local settled = inspectCoverageSettled(unit)
+	if settled then
+		observe.stablePolls = (observe.stablePolls or 0) + 1
+		if observe.stablePolls >= INSPECT_STABLE_POLLS then
+			if observe and observe.epoch == epoch then
+				observe = nil
+				-- Safe links only (tip-cache / ID rewrite) — no SetInventoryItem.
+				GSX.ScoreInspectUnit(unit)
+			end
 		end
 		return
 	end
+	observe.stablePolls = 0
 	if (now() - observe.started) >= INSPECT_LINK_WAIT_MAX then
 		if observe and observe.epoch == epoch then
 			observe = nil
+			-- Timeout: publish best-effort safe links rather than leave Inspect on "...".
+			if unitHasGear(unit) then
+				lastInspectScoreGuid = nil
+				scoreInspectFromSafeLinks(unit, guid, cache[guid])
+			end
 		end
 	end
 end
@@ -808,9 +873,12 @@ yieldBufferToInspectUnit = function(unit)
 			abandonInFlight(false)
 		end
 	end
-	-- Never keep a delayed SetInventoryItem pass while Inspect owns the buffer.
+	-- Drop generic tip follow-ups while Inspect owns the buffer; keep deferred inspect confirm.
 	pendingSlotCapture = nil
 	pendingInspectRestore = nil
+	if pendingInspectTipConfirm and guid and pendingInspectTipConfirm.guid ~= guid then
+		pendingInspectTipConfirm = nil
+	end
 	if observe and (not guid or observe.guid ~= guid) then
 		observe = nil
 	end
@@ -991,7 +1059,8 @@ function GSX.RefreshFromInspectUI(unit)
 		return nil, "invalid"
 	end
 	local cached = GSX.GetCached(guid) or getDisplayCache(guid)
-	if unitHasGear(unit) then
+	local settled = inspectCoverageSettled(unit)
+	if settled then
 		if cached and cached.status == "ready" then
 			-- Show cache now; one background pass will replace if sum differs.
 			queueCacheRefresh(unit, guid, INSPECT_FOLLOWUP)
@@ -1003,6 +1072,14 @@ function GSX.RefreshFromInspectUI(unit)
 		end
 		local entry = GSX.ScoreInspectUnit(unit)
 		return entry, (entry and entry.status == "ready") and "ready" or "loading"
+	end
+	if unitHasGear(unit) then
+		-- Partial links: keep observing; show prior ready cache if any.
+		beginObserve(unit, guid)
+		if cached and cached.status == "ready" then
+			return cached, "ready"
+		end
+		return cache[guid], "loading"
 	end
 	if cached and cached.status == "ready" then
 		return cached, "ready"
@@ -1360,6 +1437,9 @@ function GSX.OnCacheUpdate(elapsed)
 	-- Second GS/tip pass: poll every frame once scheduled (due at ~0.1s).
 	if pendingSlotCapture then
 		pollPendingSlotCapture()
+	end
+	if pendingInspectTipConfirm then
+		pollInspectTipConfirm()
 	end
 
 	processElapsed = processElapsed + elapsed

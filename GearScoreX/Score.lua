@@ -92,6 +92,9 @@ local SCALE = 1.8618
 local floor = floor
 local GetItemInfo = GetItemInfo
 local GetInventoryItemLink = GetInventoryItemLink
+local GetInventoryItemID = GetInventoryItemID
+local GetInventoryItemTransmog = GetInventoryItemTransmog
+local GetInventoryItemTexture = GetInventoryItemTexture
 local GetItemStats = GetItemStats
 local UnitExists = UnitExists
 local UnitGUID = UnitGUID
@@ -101,6 +104,7 @@ local UnitName = UnitName
 local UnitBuff = UnitBuff
 local string_find = string.find
 local string_match = string.match
+local string_gsub = string.gsub
 local string_upper = string.upper
 local string_lower = string.lower
 local tonumber = tonumber
@@ -111,6 +115,14 @@ local pcall = pcall
 local CreateFrame = CreateFrame
 local UIParent = UIParent
 local wipe = wipe
+
+-- Awesome / client may inject inventory APIs after file load.
+local function refreshInventoryApis()
+	GetInventoryItemLink = _G.GetInventoryItemLink or GetInventoryItemLink
+	GetInventoryItemID = _G.GetInventoryItemID
+	GetInventoryItemTransmog = _G.GetInventoryItemTransmog
+	GetInventoryItemTexture = _G.GetInventoryItemTexture
+end
 
 local statsBuf = {}
 
@@ -204,13 +216,14 @@ end
 -- One hidden-tooltip pass: SetInventoryItem→GetItem per equipped slot.
 -- overwrite=true replaces tip-cache entries; false only fills gaps (keeps hover remembers).
 -- Never touches GameTooltip.
--- Never runs while Inspect UI is open — SetInventoryItem steals Blizzard's inspect buffer
--- and leaves slot tips blank ("Legs") for seconds.
-function GSX.CaptureSlotTipLinks(unit, overwrite)
+-- Normally never runs while Inspect UI is open — SetInventoryItem steals Blizzard's
+-- inspect buffer and can blank slot tips. allowDuringInspect=true is only for a brief
+-- deferred confirm after Inspect links have already settled (tips already usable).
+function GSX.CaptureSlotTipLinks(unit, overwrite, allowDuringInspect)
 	if GSX.IsRuntimeReady and not GSX.IsRuntimeReady() then
 		return false
 	end
-	if InspectFrame and InspectFrame:IsShown() then
+	if InspectFrame and InspectFrame:IsShown() and not allowDuringInspect then
 		return false
 	end
 	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
@@ -259,12 +272,152 @@ function GSX.CaptureSlotTipLinksFresh(unit)
 	return GSX.CaptureSlotTipLinks(unit, true)
 end
 
--- Tip-cache link (same GetItem as slot hover) else GetInventoryItemLink.
+local function itemLinkFromId(itemId)
+	if not itemId then
+		return nil
+	end
+	local _, link = GetItemInfo(itemId)
+	return link or ("item:" .. tostring(itemId))
+end
+
+-- Keep enchant/gem fields from a display link when swapping to the real item id.
+local function linkWithItemId(link, itemId)
+	if not itemId then
+		return nil
+	end
+	if not link then
+		return itemLinkFromId(itemId)
+	end
+	local swapped, n = string_gsub(link, "item:%d+", "item:" .. tostring(itemId), 1)
+	if n and n > 0 then
+		return swapped
+	end
+	return itemLinkFromId(itemId)
+end
+
+local function readMogId(unit, slot)
+	if not GetInventoryItemTransmog then
+		return nil
+	end
+	local ok, a = pcall(GetInventoryItemTransmog, unit, slot)
+	if not ok then
+		return nil
+	end
+	local id = tonumber(a)
+	if not id or id == 0 then
+		return nil
+	end
+	return id
+end
+
+local function readInvId(unit, slot)
+	if not GetInventoryItemID then
+		return nil
+	end
+	local ok, a = pcall(GetInventoryItemID, unit, slot)
+	if not ok then
+		return nil
+	end
+	local id = tonumber(a)
+	if not id or id == 0 then
+		return nil
+	end
+	return id
+end
+
+-- Pick a scoreable link that is never the transmog appearance alone.
+-- Prefer tip-cache (SetInventoryItem→GetItem / hover), then non-mog inventory link,
+-- then GetInventoryItemID rewritten into the display link. No SetInventoryItem here
+-- (safe while Inspect UI owns the buffer).
+local function resolveSlotScoreLink(unit, slot, tipLink)
+	refreshInventoryApis()
+	local link = GetInventoryItemLink(unit, slot)
+	local mogId = readMogId(unit, slot)
+	local invId = readInvId(unit, slot)
+	local tipId = GSX.ParseItemId(tipLink)
+	local linkId = GSX.ParseItemId(link)
+
+	local function accept(id, sourceLink)
+		if not id then
+			return nil
+		end
+		if mogId and id == mogId then
+			return nil
+		end
+		if sourceLink and GSX.ParseItemId(sourceLink) == id then
+			return sourceLink
+		end
+		return linkWithItemId(sourceLink or link or tipLink, id)
+	end
+
+	if mogId then
+		local chosen = accept(tipId, tipLink)
+		if chosen then
+			return chosen
+		end
+		chosen = accept(linkId, link)
+		if chosen then
+			return chosen
+		end
+		chosen = accept(invId, link or tipLink)
+		if chosen then
+			return chosen
+		end
+		return nil
+	end
+
+	if tipLink then
+		return tipLink
+	end
+	if link then
+		return link
+	end
+	if invId then
+		return itemLinkFromId(invId)
+	end
+	return nil
+end
+
+-- Tip-cache first; else Inspect-safe real-item resolution (ID/link, never mog-only).
 function GSX.GetSlotScoreLink(unit, slot)
 	if not unit or not slot then
 		return nil
 	end
-	return GSX.GetRememberedSlotTipLink(unit, slot) or GetInventoryItemLink(unit, slot)
+	local tipLink = GSX.GetRememberedSlotTipLink(unit, slot)
+	return resolveSlotScoreLink(unit, slot, tipLink)
+end
+
+-- Equipped slot count (texture or any inventory link) vs scoreable non-mog links.
+function GSX.CountInspectSlotCoverage(unit)
+	if not unit or not UnitExists(unit) then
+		return 0, 0
+	end
+	refreshInventoryApis()
+	local equipped = 0
+	local scoreable = 0
+	for slot = 1, 18 do
+		if slot ~= 4 then
+			local has = false
+			if GetInventoryItemTexture then
+				local ok, tex = pcall(GetInventoryItemTexture, unit, slot)
+				has = ok and tex
+			end
+			if not has then
+				has = GetInventoryItemLink(unit, slot) ~= nil
+			end
+			if not has and GetInventoryItemID then
+				local id = readInvId(unit, slot)
+				has = id ~= nil
+			end
+			if has then
+				equipped = equipped + 1
+				if GSX.GetSlotScoreLink(unit, slot) then
+					scoreable = scoreable + 1
+				end
+			end
+		end
+	end
+	return scoreable, equipped
 end
 
 -- Lite GetQuality return order (quirky locals); callers unpack as Red, Blue, Green.
