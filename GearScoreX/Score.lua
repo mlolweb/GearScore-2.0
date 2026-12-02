@@ -116,8 +116,14 @@ local CreateFrame = CreateFrame
 local UIParent = UIParent
 local wipe = wipe
 
--- Awesome / client may inject inventory APIs after file load.
-local function refreshInventoryApis()
+-- Awesome / client may inject inventory APIs after file load (refresh rarely, not per slot).
+local inventoryApisAt = 0
+local function refreshInventoryApis(force)
+	local t = GetTime and GetTime() or 0
+	if (not force) and inventoryApisAt > 0 and (t - inventoryApisAt) < 5 then
+		return
+	end
+	inventoryApisAt = t
 	GetInventoryItemLink = _G.GetInventoryItemLink or GetInventoryItemLink
 	GetInventoryItemID = _G.GetInventoryItemID
 	GetInventoryItemTransmog = _G.GetInventoryItemTransmog
@@ -330,7 +336,6 @@ end
 -- then GetInventoryItemID rewritten into the display link. No SetInventoryItem here
 -- (safe while Inspect UI owns the buffer).
 local function resolveSlotScoreLink(unit, slot, tipLink)
-	refreshInventoryApis()
 	local link = GetInventoryItemLink(unit, slot)
 	local mogId = readMogId(unit, slot)
 	local invId = readInvId(unit, slot)
@@ -363,7 +368,8 @@ local function resolveSlotScoreLink(unit, slot, tipLink)
 		if chosen then
 			return chosen
 		end
-		return nil
+		-- Last resort: tip/link even if mog-tagged — deferred tip confirm upgrades real items.
+		return tipLink or link
 	end
 
 	if tipLink then
@@ -378,46 +384,46 @@ local function resolveSlotScoreLink(unit, slot, tipLink)
 	return nil
 end
 
--- Tip-cache first; else Inspect-safe real-item resolution (ID/link, never mog-only).
+-- Tip-cache first; else Inspect-safe real-item resolution (ID/link, never mog-only when avoidable).
 function GSX.GetSlotScoreLink(unit, slot)
 	if not unit or not slot then
 		return nil
 	end
+	refreshInventoryApis(false)
 	local tipLink = GSX.GetRememberedSlotTipLink(unit, slot)
 	return resolveSlotScoreLink(unit, slot, tipLink)
 end
 
--- Equipped slot count (texture or any inventory link) vs scoreable non-mog links.
+-- Cheap Inspect settle helper: equipped textures/links only (no per-slot mog resolve).
 function GSX.CountInspectSlotCoverage(unit)
 	if not unit or not UnitExists(unit) then
 		return 0, 0
 	end
-	refreshInventoryApis()
+	refreshInventoryApis(false)
 	local equipped = 0
-	local scoreable = 0
+	local linked = 0
 	for slot = 1, 18 do
 		if slot ~= 4 then
-			local has = false
+			local hasTex = false
 			if GetInventoryItemTexture then
 				local ok, tex = pcall(GetInventoryItemTexture, unit, slot)
-				has = ok and tex
+				hasTex = ok and tex and true or false
 			end
-			if not has then
-				has = GetInventoryItemLink(unit, slot) ~= nil
-			end
-			if not has and GetInventoryItemID then
-				local id = readInvId(unit, slot)
-				has = id ~= nil
-			end
-			if has then
+			local hasLink = GetInventoryItemLink(unit, slot) ~= nil
+			if hasTex or hasLink then
 				equipped = equipped + 1
-				if GSX.GetSlotScoreLink(unit, slot) then
-					scoreable = scoreable + 1
+				if hasLink then
+					linked = linked + 1
 				end
 			end
 		end
 	end
-	return scoreable, equipped
+	return linked, equipped
+end
+
+-- Call once before a full GetScore pass (optional explicit refresh).
+function GSX.PrepareSlotScoreApis()
+	refreshInventoryApis(true)
 end
 
 -- Lite GetQuality return order (quirky locals); callers unpack as Red, Blue, Green.
@@ -691,6 +697,7 @@ function GSX.GetScore(Name, Target)
 	if not UnitIsPlayer(Target) then
 		return nil, nil, nil
 	end
+	refreshInventoryApis(false)
 	local _, PlayerEnglishClass = UnitClass(Target)
 	local GearScore = 0
 	local ItemCount = 0
