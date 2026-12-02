@@ -1,14 +1,14 @@
 -------------------------------------------------------------------------------
--- GearScore2 — bootstrap
+-- GearScoreX — bootstrap
 -- Unique globals vs GearScoreLite. No Ace3.
 -- No inspect/scan/tooltip/warm-up until login + loading screen gone + settle delay.
 -------------------------------------------------------------------------------
 
-local GS2 = GearScore2 or {}
-GearScore2 = GS2
+local GSX = GearScoreX or {}
+GearScoreX = GSX
 
-GS2.VERSION = "1.0.0"
-GS2.BOOT_SETTLE_SECONDS = 2
+GSX.VERSION = "1.0.0"
+GSX.BOOT_SETTLE_SECONDS = 2
 
 local loadPrinted = false
 local loggedIn = false
@@ -27,7 +27,7 @@ local function PrintLoadBanner()
 	if not chat then
 		return
 	end
-	chat:AddMessage("|cff66ccffGearScore 2.0|r|cffffffff loaded.|r")
+	chat:AddMessage("|cff66ccffGearScore X|r|cffffffff loaded.|r")
 	chat:AddMessage("|cff888888- by Sorcher@Icecrown|r")
 end
 
@@ -42,23 +42,23 @@ local function loadingScreenVisible()
 	return false
 end
 
-function GS2.IsRuntimeReady()
+function GSX.IsRuntimeReady()
 	return runtimeReady and true or false
 end
 
-local frame = CreateFrame("Frame", "GearScore2Frame", UIParent)
-GS2.frame = frame
+local frame = CreateFrame("Frame", "GearScoreXFrame", UIParent)
+GSX.frame = frame
 
 local function initUiOnce()
 	if uiInited then
 		return
 	end
 	uiInited = true
-	GS2.InitTooltips()
-	GS2.InitCharacterUI()
+	GSX.InitTooltips()
+	GSX.InitCharacterUI()
 	if inspectUiPending or IsAddOnLoaded("Blizzard_InspectUI") then
 		inspectUiPending = false
-		GS2.OnInspectUILoaded()
+		GSX.OnInspectUILoaded()
 	end
 end
 
@@ -68,13 +68,13 @@ local function becomeRuntimeReady()
 	end
 	runtimeReady = true
 	PrintLoadBanner()
-	GS2.FlushAllCache()
+	GSX.FlushAllCache()
 	initUiOnce()
-	if GS2.InitExtraFuncs then
-		GS2.InitExtraFuncs()
+	if GSX.InitExtraFuncs then
+		GSX.InitExtraFuncs()
 	end
-	GS2.ScheduleSlotTipCapture("player", 0.25, true)
-	GS2.UpdateCharacterOverlay()
+	GSX.ScheduleSlotTipCapture("player", 0.25, true)
+	GSX.UpdateCharacterOverlay()
 end
 
 local function tryArmRuntimeReady()
@@ -89,7 +89,7 @@ local function tryArmRuntimeReady()
 		return
 	end
 	if not settleDeadline then
-		settleDeadline = GetTime() + (GS2.BOOT_SETTLE_SECONDS or 2)
+		settleDeadline = GetTime() + (GSX.BOOT_SETTLE_SECONDS or 2)
 	end
 	if GetTime() < settleDeadline then
 		return
@@ -100,14 +100,14 @@ end
 frame:SetScript("OnEvent", function(self, event, ...)
 	if event == "ADDON_LOADED" then
 		local name = ...
-		if name == "GearScore2" then
+		if name == "GearScoreX" then
 			-- ExtraFuncs is embedded below (client FrameXML-errors new TOC .lua files).
-			if GS2.InitExtraFuncs then
-				GS2.InitExtraFuncs()
+			if GSX.InitExtraFuncs then
+				GSX.InitExtraFuncs()
 			end
 		elseif name == "Blizzard_InspectUI" then
 			if runtimeReady then
-				GS2.OnInspectUILoaded()
+				GSX.OnInspectUILoaded()
 			else
 				inspectUiPending = true
 			end
@@ -131,8 +131,8 @@ frame:SetScript("OnEvent", function(self, event, ...)
 		if not runtimeReady then
 			return
 		end
-		GS2.ScheduleSlotTipCapture("player", 0.25, true)
-		GS2.UpdateCharacterOverlay()
+		GSX.ScheduleSlotTipCapture("player", 0.25, true)
+		GSX.UpdateCharacterOverlay()
 		return
 	end
 
@@ -142,9 +142,9 @@ frame:SetScript("OnEvent", function(self, event, ...)
 	end
 
 	if event == "PLAYER_EQUIPMENT_CHANGED" then
-		GS2.InvalidatePlayer()
-		GS2.ScheduleSlotTipCapture("player", 0.15, true)
-		GS2.UpdateCharacterOverlay()
+		GSX.InvalidatePlayer()
+		GSX.ScheduleSlotTipCapture("player", 0.15, true)
+		GSX.UpdateCharacterOverlay()
 	elseif event == "INSPECT_READY" then
 		local guid = ...
 		local unit = nil
@@ -159,31 +159,31 @@ frame:SetScript("OnEvent", function(self, event, ...)
 		end
 		-- Inspect UI: ScoreInspectUnit waits for readable links (no SetInventoryItem).
 		if isInspectUnit then
-			GS2.ScoreInspectUnit(unit)
+			GSX.ScoreInspectUnit(unit)
 		elseif unit then
-			GS2.ScheduleSlotTipCapture(unit, 0.15, true)
+			GSX.ScheduleSlotTipCapture(unit, 0.15, true)
 		end
-		GS2.OnInspectReady(guid)
-		GS2.UpdateInspectOverlay()
+		GSX.OnInspectReady(guid)
+		GSX.UpdateInspectOverlay()
 	elseif event == "UNIT_INVENTORY_CHANGED" then
 		local unit = ...
 		if unit == "player" then
-			GS2.InvalidatePlayer()
-			GS2.ScheduleSlotTipCapture("player", 0.15, true)
-			GS2.UpdateCharacterOverlay()
+			GSX.InvalidatePlayer()
+			GSX.ScheduleSlotTipCapture("player", 0.15, true)
+			GSX.UpdateCharacterOverlay()
 		elseif InspectFrame and InspectFrame:IsShown() and InspectFrame.unit and UnitIsUnit(unit, InspectFrame.unit) then
 			local guid = UnitGUID(unit)
 			if guid then
-				GS2.InvalidateGuid(guid)
+				GSX.InvalidateGuid(guid)
 			end
-			GS2.ScoreInspectUnit(unit)
-			GS2.UpdateInspectOverlay()
+			GSX.ScoreInspectUnit(unit)
+			GSX.UpdateInspectOverlay()
 		end
 	elseif event == "PLAYER_TARGET_CHANGED" then
 		if InspectFrame and InspectFrame:IsShown() then
-			GS2.UpdateInspectOverlay()
+			GSX.UpdateInspectOverlay()
 		end
-		GS2.OnTargetChanged()
+		GSX.OnTargetChanged()
 	elseif event == "PARTY_MEMBERS_CHANGED" or event == "RAID_ROSTER_UPDATE" then
 		-- warm-up tick will enqueue group members
 	end
@@ -208,17 +208,17 @@ frame:SetScript("OnUpdate", function(self, elapsed)
 		tryArmRuntimeReady()
 		return
 	end
-	GS2.OnCacheUpdate(elapsed)
+	GSX.OnCacheUpdate(elapsed)
 end)
 
--- GS2_EXTRAFUNCS_BEGIN
+-- GSX_EXTRAFUNCS_BEGIN
 -------------------------------------------------------------------------------
--- GearScore2 ExtraFuncs.lua (source; embedded into GearScore2.lua on deploy)
+-- GearScoreX ExtraFuncs.lua (source; embedded into GearScoreX.lua on deploy)
 -- DUEL_REQUESTED StaticPopup: GS, Resilience, icons 13/14/16
 -------------------------------------------------------------------------------
 
-local GS2 = GearScore2 or {}
-GearScore2 = GS2
+local GSX = GearScoreX or {}
+GearScoreX = GSX
 
 local ICON_SLOTS = { 13, 14, 16 }
 local ICON_SIZE = 26
@@ -226,7 +226,7 @@ local ICON_GAP = 6
 local EXTRA_HEIGHT = 70
 local BTN_BOTTOM_Y = 16
 local BTN_LIFT = 58
-local PANEL_NAME = "GS2ExtraFuncsDuelPanel"
+local PANEL_NAME = "GSXExtraFuncsDuelPanel"
 local ICON_ROW_WIDTH = ICON_SIZE * 3 + ICON_GAP * 2
 
 local activePopup = nil
@@ -346,8 +346,8 @@ local function ensurePanel()
 				GameTooltip:SetInventoryItem(activeUnit, self.slot)
 			elseif activeUnit then
 				local link = GetInventoryItemLink(activeUnit, self.slot)
-				if GS2.GetRememberedSlotTipLink then
-					link = GS2.GetRememberedSlotTipLink(activeUnit, self.slot) or link
+				if GSX.GetRememberedSlotTipLink then
+					link = GSX.GetRememberedSlotTipLink(activeUnit, self.slot) or link
 				end
 				if link then
 					GameTooltip:SetHyperlink(link)
@@ -384,8 +384,8 @@ local function paintIcons(unit)
 		local btn = icons[i]
 		local tex = unit and GetInventoryItemTexture(unit, slot) or nil
 		local link = unit and GetInventoryItemLink(unit, slot) or nil
-		if (not link or not tex) and GS2.GetRememberedSlotTipLink and unit then
-			local tipLink = GS2.GetRememberedSlotTipLink(unit, slot)
+		if (not link or not tex) and GSX.GetRememberedSlotTipLink and unit then
+			local tipLink = GSX.GetRememberedSlotTipLink(unit, slot)
 			if tipLink then
 				link = tipLink
 				if not tex then
@@ -415,20 +415,20 @@ local function paintLabels(entry, status)
 	if st == "ready" and entry then
 		local gs = entry.gs or 0
 		local r, g, b = 1, 0.82, 0
-		if GS2.GetQualityRGB then
-			r, g, b = GS2.GetQualityRGB(gs)
+		if GSX.GetQualityRGB then
+			r, g, b = GSX.GetQualityRGB(gs)
 		end
 		gsFS:SetText("GearScore: " .. gs)
 		gsFS:SetTextColor(r, g, b)
 		resFS:SetText("Resilience: " .. tostring(entry.resilience or 0))
 		resFS:SetTextColor(1, 1, 1)
 	elseif st == "oor" then
-		gsFS:SetText("GearScore: " .. (GS2.OOR_TEXT or "...out of range"))
+		gsFS:SetText("GearScore: " .. (GSX.OOR_TEXT or "...out of range"))
 		gsFS:SetTextColor(0.5, 0.5, 0.5)
 		resFS:SetText("Resilience: N/A")
 		resFS:SetTextColor(0.5, 0.5, 0.5)
 	else
-		gsFS:SetText("GearScore: " .. (GS2.LOADING_TEXT or "..."))
+		gsFS:SetText("GearScore: " .. (GSX.LOADING_TEXT or "..."))
 		gsFS:SetTextColor(0.5, 0.5, 0.5)
 		resFS:SetText("Resilience: ...")
 		resFS:SetTextColor(0.5, 0.5, 0.5)
@@ -528,16 +528,16 @@ local function requestScore(unit)
 		paintLabels(nil, "loading")
 		return
 	end
-	if GS2.IsRuntimeReady and not GS2.IsRuntimeReady() then
+	if GSX.IsRuntimeReady and not GSX.IsRuntimeReady() then
 		paintLabels(nil, "starting")
 		paintIcons(unit)
 		return
 	end
-	if not GS2.RequestUnitScore then
+	if not GSX.RequestUnitScore then
 		paintLabels(nil, "loading")
 		return
 	end
-	local entry, status = GS2.RequestUnitScore(unit, GS2.PRIORITY_MOUSEOVER or 100)
+	local entry, status = GSX.RequestUnitScore(unit, GSX.PRIORITY_MOUSEOVER or 100)
 	paintLabels(entry, status or "loading")
 	paintIcons(unit)
 end
@@ -681,7 +681,7 @@ local function onTicker(self, elapsed)
 	end
 	resolveElapsed = 0
 
-	local entry = activeGuid and GS2.GetCached and GS2.GetCached(activeGuid)
+	local entry = activeGuid and GSX.GetCached and GSX.GetCached(activeGuid)
 	if entry and entry.status == "ready" then
 		paintLabels(entry, "ready")
 		if activeUnit then
@@ -697,7 +697,7 @@ local function onTicker(self, elapsed)
 			activeGuid = UnitGUID(unit)
 			requestScore(unit)
 		end
-	elseif activeUnit and GS2.IsRuntimeReady and GS2.IsRuntimeReady() then
+	elseif activeUnit and GSX.IsRuntimeReady and GSX.IsRuntimeReady() then
 		requestScore(activeUnit)
 	end
 end
@@ -720,13 +720,13 @@ local function bindCacheListener()
 	if cacheListenerBound then
 		return
 	end
-	if GS2.RegisterCacheListener then
-		GS2.RegisterCacheListener(onCacheUpdate)
+	if GSX.RegisterCacheListener then
+		GSX.RegisterCacheListener(onCacheUpdate)
 		cacheListenerBound = true
 	end
 end
 
-function GS2.InitExtraFuncs()
+function GSX.InitExtraFuncs()
 	if inited and hooksInstalled then
 		return
 	end
@@ -740,4 +740,4 @@ function GS2.InitExtraFuncs()
 		inited = true
 	end
 end
--- GS2_EXTRAFUNCS_END
+-- GSX_EXTRAFUNCS_END

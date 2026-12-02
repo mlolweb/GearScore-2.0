@@ -1,12 +1,12 @@
 -------------------------------------------------------------------------------
--- GearScore2 — Score.lua
+-- GearScoreX — Score.lua
 -- Exact port of GearScoreLite v1.84 formula, slot tables, and quality colors.
 -------------------------------------------------------------------------------
 
-local GS2 = GearScore2 or {}
-GearScore2 = GS2
+local GSX = GearScoreX or {}
+GearScoreX = GSX
 
-GS2.ItemTypes = {
+GSX.ItemTypes = {
 	["INVTYPE_RELIC"] = { SlotMOD = 0.3164, ItemSlot = 18, Enchantable = false },
 	["INVTYPE_TRINKET"] = { SlotMOD = 0.5625, ItemSlot = 33, Enchantable = false },
 	["INVTYPE_2HWEAPON"] = { SlotMOD = 2.000, ItemSlot = 16, Enchantable = true },
@@ -33,7 +33,7 @@ GS2.ItemTypes = {
 	["INVTYPE_BODY"] = { SlotMOD = 0, ItemSlot = 4, Enchantable = false },
 }
 
-GS2.Formula = {
+GSX.Formula = {
 	["A"] = {
 		[4] = { A = 91.4500, B = 0.6500 },
 		[3] = { A = 81.3750, B = 0.8125 },
@@ -47,7 +47,7 @@ GS2.Formula = {
 	},
 }
 
-GS2.Quality = {
+GSX.Quality = {
 	[6000] = {
 		Red = { A = 0.94, B = 5000, C = 0.00006, D = 1 },
 		Green = { A = 0.47, B = 5000, C = 0.00047, D = -1 },
@@ -114,16 +114,16 @@ local wipe = wipe
 
 local statsBuf = {}
 
-local ItemTypes = GS2.ItemTypes
-local Formula = GS2.Formula
-local Quality = GS2.Quality
+local ItemTypes = GSX.ItemTypes
+local Formula = GSX.Formula
+local Quality = GSX.Quality
 
 -- Single shared source for item tips / Inspect overlay / mouseover:
 -- tip-cache from SetInventoryItem→GetItem (hidden scan tip, or live GameTooltip hover),
 -- else fall back to GetInventoryItemLink.
 local slotTipLinks = {}
 
-function GS2.ParseItemId(linkOrString)
+function GSX.ParseItemId(linkOrString)
 	if not linkOrString then
 		return nil
 	end
@@ -138,20 +138,20 @@ end
 local scanTip
 local function getScanTip()
 	if not scanTip then
-		scanTip = CreateFrame("GameTooltip", "GearScore2ScanTooltip", UIParent, "GameTooltipTemplate")
+		scanTip = CreateFrame("GameTooltip", "GearScoreXScanTooltip", UIParent, "GameTooltipTemplate")
 		scanTip:SetOwner(UIParent, "ANCHOR_NONE")
 		scanTip:Hide()
 	end
 	return scanTip
 end
 
-function GS2.ClearSlotTipLinks(guid)
+function GSX.ClearSlotTipLinks(guid)
 	if guid then
 		slotTipLinks[guid] = nil
 	end
 end
 
-function GS2.RememberSlotTipLink(unit, slot, link)
+function GSX.RememberSlotTipLink(unit, slot, link)
 	if not unit or not slot or not link then
 		return
 	end
@@ -167,7 +167,7 @@ function GS2.RememberSlotTipLink(unit, slot, link)
 	bySlot[slot] = link
 end
 
-function GS2.GetRememberedSlotTipLink(unit, slot)
+function GSX.GetRememberedSlotTipLink(unit, slot)
 	local guid = unit and UnitGUID(unit)
 	if not guid then
 		return nil
@@ -176,7 +176,7 @@ function GS2.GetRememberedSlotTipLink(unit, slot)
 	return bySlot and bySlot[slot] or nil
 end
 
-function GS2.HasSlotTipLinkCache(unit)
+function GSX.HasSlotTipLinkCache(unit)
 	local guid = unit and UnitGUID(unit)
 	local bySlot = guid and slotTipLinks[guid]
 	if not bySlot then
@@ -206,8 +206,8 @@ end
 -- Never touches GameTooltip.
 -- Never runs while Inspect UI is open — SetInventoryItem steals Blizzard's inspect buffer
 -- and leaves slot tips blank ("Legs") for seconds.
-function GS2.CaptureSlotTipLinks(unit, overwrite)
-	if GS2.IsRuntimeReady and not GS2.IsRuntimeReady() then
+function GSX.CaptureSlotTipLinks(unit, overwrite)
+	if GSX.IsRuntimeReady and not GSX.IsRuntimeReady() then
 		return false
 	end
 	if InspectFrame and InspectFrame:IsShown() then
@@ -251,24 +251,24 @@ function GS2.CaptureSlotTipLinks(unit, overwrite)
 end
 
 -- Fresh one-pass resweep (inspect ready / new NotifyInspect).
-function GS2.CaptureSlotTipLinksFresh(unit)
+function GSX.CaptureSlotTipLinksFresh(unit)
 	local guid = unit and UnitGUID(unit)
 	if guid then
 		slotTipLinks[guid] = nil
 	end
-	return GS2.CaptureSlotTipLinks(unit, true)
+	return GSX.CaptureSlotTipLinks(unit, true)
 end
 
 -- Tip-cache link (same GetItem as slot hover) else GetInventoryItemLink.
-function GS2.GetSlotScoreLink(unit, slot)
+function GSX.GetSlotScoreLink(unit, slot)
 	if not unit or not slot then
 		return nil
 	end
-	return GS2.GetRememberedSlotTipLink(unit, slot) or GetInventoryItemLink(unit, slot)
+	return GSX.GetRememberedSlotTipLink(unit, slot) or GetInventoryItemLink(unit, slot)
 end
 
 -- Lite GetQuality return order (quirky locals); callers unpack as Red, Blue, Green.
-function GS2.GetQuality(ItemScore)
+function GSX.GetQuality(ItemScore)
 	if ItemScore > 5999 then
 		ItemScore = 5999
 	end
@@ -289,8 +289,8 @@ end
 
 -- Correct RGB for SetTextColor / AddDoubleLine (matches Lite call-site unpacking).
 -- Slight lift toward white so dark legendaries stay readable on tooltips.
-function GS2.GetQualityRGB(score)
-	local Red, Blue, Green = GS2.GetQuality(score)
+function GSX.GetQualityRGB(score)
+	local Red, Blue, Green = GSX.GetQuality(score)
 	local lift = 0.22
 	Red = (Red or 0) + (1 - (Red or 0)) * lift
 	Green = (Green or 0) + (1 - (Green or 0)) * (lift * 0.85)
@@ -301,7 +301,7 @@ function GS2.GetQualityRGB(score)
 	return Red, Green, Blue
 end
 
-function GS2.GetEnchantInfo(ItemLink, ItemEquipLoc)
+function GSX.GetEnchantInfo(ItemLink, ItemEquipLoc)
 	local typeInfo = ItemEquipLoc and ItemTypes[ItemEquipLoc]
 	if not ItemLink or not typeInfo then
 		return 1
@@ -322,7 +322,7 @@ function GS2.GetEnchantInfo(ItemLink, ItemEquipLoc)
 end
 
 -- skipColor: aggregate GetScore path does not need quality RGB (tooltips still compute colors).
-function GS2.GetItemScore(ItemLink, skipColor)
+function GSX.GetItemScore(ItemLink, skipColor)
 	local QualityScale = 1
 	local PVPScore = 0
 	local GearScore = 0
@@ -356,7 +356,7 @@ function GS2.GetItemScore(ItemLink, skipColor)
 			GearScore = floor(((ItemLevel - fa) / fb) * typeInfo.SlotMOD * SCALE * QualityScale)
 			local Red, Green, Blue = 1, 1, 1
 			if not skipColor then
-				Red, Green, Blue = GS2.GetQuality((floor(((ItemLevel - fa) / fb) * 1 * SCALE)) * 11.25)
+				Red, Green, Blue = GSX.GetQuality((floor(((ItemLevel - fa) / fb) * 1 * SCALE)) * 11.25)
 			end
 			if ItemLevel == 187.05 then
 				ItemLevel = 0
@@ -364,11 +364,11 @@ function GS2.GetItemScore(ItemLink, skipColor)
 			if GearScore < 0 then
 				GearScore = 0
 				if not skipColor then
-					Red, Green, Blue = GS2.GetQuality(1)
+					Red, Green, Blue = GSX.GetQuality(1)
 				end
 			end
 			PVPScore = 0
-			local percent = (GS2.GetEnchantInfo(ItemLink, ItemEquipLoc) or 1)
+			local percent = (GSX.GetEnchantInfo(ItemLink, ItemEquipLoc) or 1)
 			GearScore = floor(GearScore * percent)
 			return GearScore, ItemLevel, typeInfo.ItemSlot, Red, Green, Blue, PVPScore, ItemEquipLoc, percent
 		end
@@ -534,7 +534,7 @@ local function auraResilience(unit)
 end
 
 -- Returns gs, avgIlvl, resilienceSum (one inventory/tip-cache pass).
-function GS2.GetScore(Name, Target)
+function GSX.GetScore(Name, Target)
 	if not UnitIsPlayer(Target) then
 		return nil, nil, nil
 	end
@@ -547,8 +547,8 @@ function GS2.GetScore(Name, Target)
 	local TitanGrip = 1
 	local playerName = UnitName("player")
 
-	local mhLink = GS2.GetSlotScoreLink(Target, 16)
-	local ohLink = GS2.GetSlotScoreLink(Target, 17)
+	local mhLink = GSX.GetSlotScoreLink(Target, 16)
+	local ohLink = GSX.GetSlotScoreLink(Target, 17)
 
 	if mhLink and ohLink then
 		local _, _, _, _, _, _, _, _, ItemEquipLoc = GetItemInfo(mhLink)
@@ -562,7 +562,7 @@ function GS2.GetScore(Name, Target)
 		if ItemEquipLoc == "INVTYPE_2HWEAPON" then
 			TitanGrip = 0.5
 		end
-		local TempScore, ItemLevel = GS2.GetItemScore(ohLink, true)
+		local TempScore, ItemLevel = GSX.GetItemScore(ohLink, true)
 		if TempScore and TempScore >= 0 then
 			if PlayerEnglishClass == "HUNTER" then
 				TempScore = TempScore * 0.3164
@@ -576,9 +576,9 @@ function GS2.GetScore(Name, Target)
 
 	for i = 1, 18 do
 		if (i ~= 4) and (i ~= 17) then
-			local ItemLink = (i == 16) and mhLink or GS2.GetSlotScoreLink(Target, i)
+			local ItemLink = (i == 16) and mhLink or GSX.GetSlotScoreLink(Target, i)
 			if ItemLink then
-				local TempScore, ItemLevel = GS2.GetItemScore(ItemLink, true)
+				local TempScore, ItemLevel = GSX.GetItemScore(ItemLink, true)
 				if TempScore and TempScore >= 0 then
 					if (i == 16) and (PlayerEnglishClass == "HUNTER") then
 						TempScore = TempScore * 0.3164

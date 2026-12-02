@@ -1,5 +1,5 @@
 ## Interface: 30300
-## Title: GearScore 2.0
+## Title: GearScore X
 ## Notes: GearScore, iLvl, and Resilience for mouseover, Inspect, and duel requests.
 ## Author: Sorcher @ Icecrown
 ## Version: 1.0.0
@@ -8,4 +8,4 @@ Score.lua
 InspectCache.lua
 Tooltips.lua
 CharacterUI.lua
-GearScore2.lua
+GearScoreX.lua

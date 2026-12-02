@@ -1,10 +1,10 @@
 -------------------------------------------------------------------------------
--- GearScore2 — Tooltips.lua
+-- GearScoreX — Tooltips.lua
 -- Unit mouseover GS+iLevel; item tooltips; safe single-line refresh.
 -------------------------------------------------------------------------------
 
-local GS2 = GearScore2 or {}
-GearScore2 = GS2
+local GSX = GearScoreX or {}
+GearScoreX = GSX
 
 local tooltipUnitGuid = nil
 local hookBusy = false
@@ -90,8 +90,8 @@ local function findPrefixedLines(tooltip, prefix, buf)
 end
 
 local function hideUnitTipSeparator(tooltip)
-	if tooltip and tooltip.gs2Sep then
-		tooltip.gs2Sep:Hide()
+	if tooltip and tooltip.gsxSep then
+		tooltip.gsxSep:Hide()
 	end
 end
 
@@ -100,14 +100,14 @@ local function showUnitTipSeparator(tooltip, gsLeft)
 	if not tooltip or not gsLeft then
 		return
 	end
-	if not tooltip.gs2Sep then
+	if not tooltip.gsxSep then
 		local tex = tooltip:CreateTexture(nil, "ARTWORK")
 		tex:SetTexture("Interface\\Buttons\\WHITE8X8")
 		tex:SetHeight(1)
 		tex:SetVertexColor(0.55, 0.55, 0.60, 0.85)
-		tooltip.gs2Sep = tex
+		tooltip.gsxSep = tex
 	end
-	local tex = tooltip.gs2Sep
+	local tex = tooltip.gsxSep
 	tex:ClearAllPoints()
 	tex:SetPoint("LEFT", tooltip, "LEFT", 8, 0)
 	tex:SetPoint("RIGHT", tooltip, "RIGHT", -8, 0)
@@ -130,15 +130,15 @@ local function applyUnitScoreLine(tooltip, entry, status)
 		local gs = entry.gs or 0
 		local ilvl = entry.ilvl or 0
 		res = tonumber(entry.resilience) or 0
-		r, g, b = GS2.GetQualityRGB(gs)
+		r, g, b = GSX.GetQualityRGB(gs)
 		local val = "|cff" .. rgbHex(r, g, b)
 		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. val .. gs .. LABEL_END
 		rightText = val .. "(iLevel: " .. ilvl .. ")" .. LABEL_END
 	elseif st == "oor" or (entry and entry.reason == "oor") then
-		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. (GS2.OOR_TEXT or "...out of range")
+		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. (GSX.OOR_TEXT or "...out of range")
 		rightText = ""
 	elseif st == "loading" or st == "starting" then
-		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. GS2.LOADING_TEXT
+		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. GSX.LOADING_TEXT
 		rightText = ""
 	else
 		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " N/A"
@@ -212,17 +212,17 @@ local function isSameApplied(guid, status, gs, ilvl, res)
 		and lastAppliedRes == res
 end
 
-function GS2.GetTooltipUnitGuid()
+function GSX.GetTooltipUnitGuid()
 	return tooltipUnitGuid
 end
 
-function GS2.IsTooltipShowingLoading()
+function GSX.IsTooltipShowingLoading()
 	return lastAppliedStatus == "loading" or lastAppliedStatus == "starting"
 end
 
 -- Target acquired: if unit tip is stuck on "..." for that player, score and refresh.
-function GS2.OnTargetChanged()
-	if GS2.IsRuntimeReady and not GS2.IsRuntimeReady() then
+function GSX.OnTargetChanged()
+	if GSX.IsRuntimeReady and not GSX.IsRuntimeReady() then
 		return
 	end
 	if not UnitExists("target") or not UnitIsPlayer("target") then
@@ -242,7 +242,7 @@ function GS2.OnTargetChanged()
 	if not GameTooltip:IsShown() then
 		return
 	end
-	if not GS2.IsTooltipShowingLoading() then
+	if not GSX.IsTooltipShowingLoading() then
 		return
 	end
 
@@ -257,7 +257,7 @@ function GS2.OnTargetChanged()
 
 	tooltipUnitGuid = targetGuid
 	hookBusy = true
-	local entry, status = GS2.RequestUnitScore(unit, GS2.PRIORITY_MOUSEOVER)
+	local entry, status = GSX.RequestUnitScore(unit, GSX.PRIORITY_MOUSEOVER)
 	if tipUnit and UnitGUID(tipUnit) == targetGuid then
 		applyUnitScoreLine(GameTooltip, entry, status)
 		setLastApplied(
@@ -274,11 +274,11 @@ function GS2.OnTargetChanged()
 	hookBusy = false
 end
 
-function GS2.HookSetUnit(tooltip)
+function GSX.HookSetUnit(tooltip)
 	if hookBusy then
 		return
 	end
-	if GS2.IsRuntimeReady and not GS2.IsRuntimeReady() then
+	if GSX.IsRuntimeReady and not GSX.IsRuntimeReady() then
 		return
 	end
 	tooltip = tooltip or GameTooltip
@@ -298,7 +298,7 @@ function GS2.HookSetUnit(tooltip)
 	tooltipUnitGuid = UnitGUID(unit)
 
 	hookBusy = true
-	local entry, status = GS2.RequestUnitScore(unit, GS2.PRIORITY_MOUSEOVER)
+	local entry, status = GSX.RequestUnitScore(unit, GSX.PRIORITY_MOUSEOVER)
 	applyUnitScoreLine(tooltip, entry, status)
 	setLastApplied(
 		tooltipUnitGuid,
@@ -341,15 +341,15 @@ local function refreshUnitTooltipIfNeeded(guid, entry)
 	GameTooltip:Show()
 end
 
-GS2.RegisterCacheListener(function(guid, entry)
+GSX.RegisterCacheListener(function(guid, entry)
 	refreshUnitTooltipIfNeeded(guid, entry)
 end)
 
-function GS2.HookItem(tooltip)
+function GSX.HookItem(tooltip)
 	if not tooltip then
 		return
 	end
-	if GS2.IsRuntimeReady and not GS2.IsRuntimeReady() then
+	if GSX.IsRuntimeReady and not GSX.IsRuntimeReady() then
 		return
 	end
 	local ItemName, ItemLink = tooltip:GetItem()
@@ -366,7 +366,7 @@ function GS2.HookItem(tooltip)
 		clearLineIndexes(tipName, extrasBuf, extraCount)
 	end
 
-	local ItemScore, ItemLevel, _, Red, Green, Blue = GS2.GetItemScore(ItemLink)
+	local ItemScore, ItemLevel, _, Red, Green, Blue = GSX.GetItemScore(ItemLink)
 	if ItemScore and ItemScore >= 0 then
 		local leftText = "GearScore: " .. ItemScore
 		local rightText = "(iLevel " .. (ItemLevel or 0) .. ")"
@@ -387,26 +387,26 @@ function GS2.HookItem(tooltip)
 	end
 end
 
-function GS2.InitTooltips()
+function GSX.InitTooltips()
 	GameTooltip:HookScript("OnTooltipSetUnit", function(tip)
-		GS2.HookSetUnit(tip)
+		GSX.HookSetUnit(tip)
 	end)
 	GameTooltip:HookScript("OnTooltipSetItem", function(tip)
-		GS2.HookItem(tip)
+		GSX.HookItem(tip)
 	end)
 	if ItemRefTooltip then
 		ItemRefTooltip:HookScript("OnTooltipSetItem", function(tip)
-			GS2.HookItem(tip)
+			GSX.HookItem(tip)
 		end)
 	end
 	if ShoppingTooltip1 then
 		ShoppingTooltip1:HookScript("OnTooltipSetItem", function(tip)
-			GS2.HookItem(tip)
+			GSX.HookItem(tip)
 		end)
 	end
 	if ShoppingTooltip2 then
 		ShoppingTooltip2:HookScript("OnTooltipSetItem", function(tip)
-			GS2.HookItem(tip)
+			GSX.HookItem(tip)
 		end)
 	end
 	-- No SetInventoryItem → NotifyInspect hook (raced Blizzard Inspect and emptied slot tips).
