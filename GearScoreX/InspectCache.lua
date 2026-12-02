@@ -17,7 +17,7 @@ GSX.RETRY_BACKOFF_MAX = 10
 GSX.INSPECT_POLL_TRIES = 8
 GSX.INSPECT_TIMEOUT = 4
 -- Bump when slot/tooltip item resolution changes (invalidates prior GUID scores).
-GSX.SCORING_REVISION = 19
+GSX.SCORING_REVISION = 20
 
 -- Loading placeholder on tooltips / overlays
 GSX.LOADING_TEXT = "..."
@@ -107,16 +107,24 @@ local function unitHasGear(unit)
 	return false
 end
 
--- True when every equipped Inspect slot has a non-mog score link (ID/tip-safe).
+-- True when equipped slots have inventory links present (cheap; no mog resolve per slot).
+-- Real-item upgrade happens via GetSlotScoreLink + one deferred tip confirm.
 local function inspectCoverageSettled(unit)
 	if not GSX.CountInspectSlotCoverage then
 		return unitHasGear(unit), 0, 0
 	end
-	local scoreable, equipped = GSX.CountInspectSlotCoverage(unit)
+	local linked, equipped = GSX.CountInspectSlotCoverage(unit)
 	if equipped <= 0 then
-		return false, scoreable, equipped
+		return false, linked, equipped
 	end
-	return scoreable >= equipped, scoreable, equipped
+	-- Require links for all textured slots, or at least a solid majority once gear started.
+	if linked >= equipped then
+		return true, linked, equipped
+	end
+	if equipped >= 8 and linked >= (equipped - 1) then
+		return true, linked, equipped
+	end
+	return false, linked, equipped
 end
 
 function GSX.RegisterCacheListener(fn)
@@ -191,16 +199,17 @@ local CONFIRM_FOLLOWUP = 0.1
 local RETRY_SPACING = 0.1
 local RETRY_MAX = 3
 local INSPECT_FOLLOWUP = 0.1
--- Inspect open: wait for full non-mog link coverage without SetInventoryItem; poll tight.
-local INSPECT_LINK_POLL = 0.02
+-- Inspect open: wait for inv-link coverage without SetInventoryItem; poll modestly (FPS).
+local INSPECT_LINK_POLL = 0.08
 local INSPECT_LINK_WAIT_MAX = 1.25
 local INSPECT_STABLE_POLLS = 2
 -- After settle, one deferred tip-cache confirm (SetInventoryItem once tips are already live).
-local INSPECT_TIP_CONFIRM_DELAY = 0.25
+local INSPECT_TIP_CONFIRM_DELAY = 0.35
 local lastInspectScoreGuid = nil
 local lastInspectScoreAt = 0
 local observePollElapsed = 0
 local pendingInspectTipConfirm = nil -- { unit, guid, at }
+local inspectTipConfirmDone = {} -- [guid] = true for this Inspect open
 
 local function refreshOverlaysForGuid(guid)
 	if GSX.UpdateInspectOverlay then
@@ -278,6 +287,10 @@ local function scheduleInspectTipConfirm(unit, guid)
 	if not unit or not guid or not isInspectUIOpen() then
 		return
 	end
+	-- One deferred tip confirm per GUID per Inspect open (avoid reschedule storms / FPS hit).
+	if inspectTipConfirmDone[guid] or (pendingInspectTipConfirm and pendingInspectTipConfirm.guid == guid) then
+		return
+	end
 	pendingInspectTipConfirm = {
 		unit = unit,
 		guid = guid,
@@ -301,6 +314,7 @@ local function pollInspectTipConfirm()
 	if not unit or not UnitExists(unit) or UnitGUID(unit) ~= guid then
 		return
 	end
+	inspectTipConfirmDone[guid] = true
 	-- Brief deferred capture after links settled — tips already usable; fills tip-cache
 	-- with real SetInventoryItem→GetItem links so GS matches hover without manual sweeps.
 	if GSX.CaptureSlotTipLinks then
@@ -313,6 +327,9 @@ end
 
 -- Score via GetSlotScoreLink (tip-cache / non-mog ID+link). No immediate SetInventoryItem.
 local function scoreInspectFromSafeLinks(unit, guid, prev)
+	if GSX.PrepareSlotScoreApis then
+		GSX.PrepareSlotScoreApis()
+	end
 	local prevGs = prev and prev.status == "ready" and prev.gs or nil
 	local prevIlvl = prev and prev.status == "ready" and prev.ilvl or nil
 	local name = UnitName(unit) or (prev and prev.name)
@@ -330,7 +347,7 @@ local function scoreInspectFromSafeLinks(unit, guid, prev)
 end
 
 -- Inspect open / unit swap: never SetInventoryItem (keeps Blizzard slot tips usable).
--- Wait until equipped slots all resolve to non-mog score links, then publish.
+-- Wait until equipped slots have inv links, then publish; tip confirm upgrades real GS once.
 function GSX.ScoreInspectUnit(unit)
 	if GSX.IsRuntimeReady and not GSX.IsRuntimeReady() then
 		return nil
@@ -347,16 +364,16 @@ function GSX.ScoreInspectUnit(unit)
 
 	local prev = cache[guid]
 	local settled = inspectCoverageSettled(unit)
-	-- Coverage incomplete: leave Blizzard alone; tight-poll until full non-mog set (or timeout).
+	-- Coverage incomplete: leave Blizzard alone; poll until inv links settle (or timeout).
 	if not settled then
 		beginObserve(unit, guid)
 		refreshOverlaysForGuid(guid)
 		return prev or cache[guid]
 	end
 
-	-- Debounce only after coverage is settled (do not block the tight link-wait poll).
+	-- Debounce only after coverage is settled (do not block the link-wait poll).
 	local t = now()
-	if lastInspectScoreGuid == guid and (t - lastInspectScoreAt) < 0.05 then
+	if lastInspectScoreGuid == guid and (t - lastInspectScoreAt) < 0.08 then
 		return cache[guid]
 	end
 	lastInspectScoreGuid = guid
@@ -879,8 +896,23 @@ yieldBufferToInspectUnit = function(unit)
 	if pendingInspectTipConfirm and guid and pendingInspectTipConfirm.guid ~= guid then
 		pendingInspectTipConfirm = nil
 	end
+	if guid then
+		-- Allow a fresh tip-confirm for the Inspect unit; drop other GUID flags.
+		for g in pairs(inspectTipConfirmDone) do
+			if g ~= guid then
+				inspectTipConfirmDone[g] = nil
+			end
+		end
+	end
 	if observe and (not guid or observe.guid ~= guid) then
 		observe = nil
+	end
+end
+
+function GSX.ClearInspectTipConfirmState()
+	pendingInspectTipConfirm = nil
+	for g in pairs(inspectTipConfirmDone) do
+		inspectTipConfirmDone[g] = nil
 	end
 end
 

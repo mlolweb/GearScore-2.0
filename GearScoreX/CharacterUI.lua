@@ -185,6 +185,9 @@ local function createInspectOverlay()
 		end)
 		InspectFrame:HookScript("OnHide", function()
 			inspectBoundGuid = nil
+			if GSX.ClearInspectTipConfirmState then
+				GSX.ClearInspectTipConfirmState()
+			end
 			-- Resume mouseover / warm-up queue paused while Inspect owned NotifyInspect.
 			GSX.ProcessQueue()
 		end)
